@@ -1378,11 +1378,7 @@ pub struct RawListener {
     // `Vec<(String, String)>`) would swallow every `users:` key and a
     // vless uuid list would fail to parse (upstream 0.30.0 collision).
     #[cfg(feature = "server-inbound")]
-    #[serde(
-        untagged,
-        rename = "users",
-        skip_serializing_if = "skip_inbound_users_wire_serialization"
-    )]
+    #[serde(rename = "users", skip_serializing_if = "skip_inbound_users_wire_serialization")]
     pub inbound_users: Option<InboundUsersWire>,
     // `allow-insecure` is NOT re-declared here: upstream's anytls field is
     // the same `Option<bool>` shape and already claims the key, so the
