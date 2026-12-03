@@ -38,6 +38,11 @@ pub(crate) fn flatten_header_map(map: &HashMap<String, StringOrList>) -> Vec<(St
 /// duplicate YAML keys visible (a map silently collapses last-wins);
 /// non-string values hard-error on the spot. `null` is absent; anything
 /// that is not a mapping is a shape error.
+///
+/// FORK DELTA: only referenced by the upstream `users` field, which is
+/// cfg'd out under `server-inbound` (the fork's `inbound_users` claims
+/// the key) — gate the helper the same way or it is dead code there.
+#[cfg(not(feature = "server-inbound"))]
 fn deser_user_map<'de, D>(deserializer: D) -> Result<Option<Vec<(String, String)>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -97,6 +102,9 @@ where
 /// `Vec<(String, String)>`'s derived form is a *sequence* of pairs
 /// (and `Some([])` would emit `[]`), which `deser_user_map` refuses.
 /// Persisted configs (PUT /configs) must round-trip (F03).
+///
+/// FORK DELTA: cfg'd with its only user (see `deser_user_map`).
+#[cfg(not(feature = "server-inbound"))]
 fn ser_user_map<S>(value: &Option<Vec<(String, String)>>, s: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
