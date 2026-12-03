@@ -543,11 +543,12 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         1,
         "bind_udp's fall-through when no binding/protector is installed",
     ),
+    // Inbound controller sockets, not outbound dials.
     (
-        "crates/meow-proxy/src/direct.rs",
+        "crates/meow-api/src/endpoint.rs",
         "Socket::new(",
         1,
-        "routing-mark dial; applies meow_common::apply_outbound_interface_for_peer itself",
+        "the external-controller-tls listener's dual-stack [::] bind",
     ),
     // Vendored anytls: its own protect helper and its server side.
     (
@@ -593,8 +594,9 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meow-dns/src/server.rs",
         "UdpSocket::bind(",
-        1,
-        "inbound DNS listener",
+        2,
+        "inbound DNS listener — :0 retries alternate which protocol picks \
+         the port (Windows per-protocol exclusions can partition it)",
     ),
     (
         "crates/meow-listener/src/socks5_udp.rs",
@@ -609,6 +611,18 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "local-address probe for the traffic ledger's app lookup (macOS, \
          Windows): bound to a flow's source address and dropped unused, never \
          sends",
+    ),
+    (
+        "crates/meow-listener/src/tproxy/mod.rs",
+        "TcpSocket::new_v4(",
+        1,
+        "inbound tproxy listening socket (IP_TRANSPARENT before bind), never dials",
+    ),
+    (
+        "crates/meow-listener/src/tproxy/mod.rs",
+        "TcpSocket::new_v6(",
+        1,
+        "inbound tproxy listening socket (IPV6_TRANSPARENT before bind), never dials",
     ),
     (
         "crates/meow-listener/src/tproxy/udp.rs",
@@ -629,10 +643,38 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "NETLINK_ROUTE socket installing the TUN policy rules; not IP-routed",
     ),
     (
+        "crates/meow-common/src/nftset.rs",
+        "libc::socket(",
+        1,
+        "AF_NETLINK nftables set-element socket; not IP-routed",
+    ),
+    (
         "crates/meow-app/src/arp.rs",
         "libc::socket(",
         1,
         "AF_PACKET ARP frame on an explicit interface; not IP-routed",
+    ),
+    (
+        "crates/meow-proxy/src/wireguard/pump.rs",
+        "Socket::new(",
+        2,
+        "smoltcp tcp::Socket/udp::Socket struct constructors — userspace \
+         netstack objects with no fd to bind; the endpoint OS socket is \
+         created via meow_common::bind_udp_for_peer (adapter.rs)",
+    ),
+    (
+        "crates/meow-listener/src/wireguard/actor.rs",
+        "Socket::new(",
+        1,
+        "smoltcp tcp::Socket struct constructor for the lazy listen pool — \
+         userspace netstack object with no fd to bind",
+    ),
+    (
+        "crates/meow-listener/src/wireguard/mod.rs",
+        "UdpSocket::bind(",
+        1,
+        "inbound WireGuard listener endpoint socket facing the peers — \
+         bound by the app before spawn, never dials",
     ),
     // A separate process, never inside the engine.
     (

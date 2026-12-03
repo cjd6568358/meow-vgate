@@ -1,7 +1,8 @@
 use crate::cache::{DnsCache, DnsCacheSnapshotEntry, FamilyCacheHit, FamilyNeg, QueryFamilies};
 use crate::client::{prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet};
 use crate::fakeip::{Pool, Skipper};
-use crate::upstream::{HostOrIp, NameServerEntry, NameServerUrl};
+use crate::response_policy::{ResponseAction, ResponseRule};
+use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
 use dashmap::DashMap;
 use futures::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::Message;
@@ -41,7 +42,9 @@ impl From<Vec<IpAddr>> for HostEntry {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BootstrapError {
-    #[error("default-nameserver entry '{entry}' must be a plain UDP/TCP nameserver (tls:// and https:// are not allowed here because they would create a bootstrap loop)")]
+    #[error(
+        "default-nameserver entry '{entry}' must use an IP literal — a bootstrap root cannot carry a hostname that itself needs resolving"
+    )]
     DefaultNameserverNotPlain { entry: String },
     #[error("cannot resolve '{host}' via bootstrap nameserver: {source}")]
     CannotResolve { host: String, source: BoxError },
@@ -137,6 +140,9 @@ pub struct NameserverPolicy {
     /// Whether the next domain key may join a trailing `Domains` arm;
     /// [`Self::close_domain_arm`] clears it so the next one opens a new arm.
     domain_arm_open: bool,
+    /// `nameserver-policy-exclusive`: a matched entry owns its query
+    /// end-to-end — see [`Self::with_exclusive`].
+    exclusive: bool,
 }
 
 impl Default for NameserverPolicy {
@@ -151,7 +157,22 @@ impl NameserverPolicy {
             arms: Vec::new(),
             clients: Vec::new(),
             domain_arm_open: false,
+            exclusive: false,
         }
+    }
+
+    /// Make a matched policy the sole source for a query
+    /// (`nameserver-policy-exclusive`): the matched entry's nameservers
+    /// answer or the query fails — the fallback-filter domain gate, its
+    /// `ipcidr`/geoip rejection, and the main/fallback tiers are all
+    /// skipped. This is mihomo `ipExchange` parity: upstream returns
+    /// right after `matchPolicy`, so a matched domain's answer is never
+    /// filtered either. The flag is policy-wide (per-key exclusivity is
+    /// not offered); confining a zone to a private upstream means
+    /// trusting that upstream's answers as-is.
+    pub fn with_exclusive(mut self, exclusive: bool) -> Self {
+        self.exclusive = exclusive;
+        self
     }
 
     /// End the open domain arm without adding a matcher: the next domain
@@ -229,6 +250,12 @@ impl NameserverPolicy {
             .push(PolicyArm::Matcher(MatcherPolicyEntry { matcher, entry }));
     }
 
+    /// Whether a matched entry confines its query to its own nameservers
+    /// (`nameserver-policy-exclusive`) — see [`Self::with_exclusive`].
+    pub fn is_exclusive(&self) -> bool {
+        self.exclusive
+    }
+
     /// First-match-wins scan over the document-ordered arms: a `Domains`
     /// arm answers with a trie `search` (which case-folds the query), a
     /// `Matcher` arm calls its closure.
@@ -298,6 +325,7 @@ pub struct Resolver {
     /// [`InflightMap`].
     inflight: [InflightMap; 3],
     policy: Option<NameserverPolicy>,
+    response_rules: Vec<ResponseRule>,
     fallback_filter: Option<FallbackFilter>,
     /// IPv4 fake-IP pool (None when fake-ip mode is disabled or only v6 is configured).
     fakeip_v4: Option<Arc<Pool>>,
@@ -319,6 +347,44 @@ pub struct Resolver {
 }
 
 impl Resolver {
+    /// Install wire-response rules after configuring the fake-IP pools.
+    pub fn set_response_rules(&mut self, rules: Vec<ResponseRule>) -> Result<(), &'static str> {
+        if rules
+            .iter()
+            .any(|rule| rule.action == ResponseAction::FakeIp)
+            && (self.mode != DnsMode::FakeIp
+                || (self.fakeip_v4.is_none() && self.fakeip_v6.is_none()))
+        {
+            return Err("dns.response-rules: fake-ip requires enhanced-mode: fake-ip and a pool");
+        }
+        self.response_rules = rules;
+        Ok(())
+    }
+
+    pub(crate) fn has_response_rules(&self) -> bool {
+        !self.response_rules.is_empty()
+    }
+
+    pub(crate) fn response_action(&self, host: &str, qtype: u16) -> Option<ResponseAction> {
+        // Address aliases are explicit hosts overrides too. Generic types
+        // still use response rules, because the hosts table cannot answer them.
+        if matches!(qtype, 1 | 28) && self.use_hosts && self.hosts.search(host).is_some() {
+            return None;
+        }
+        self.response_rules
+            .iter()
+            .find(|rule| rule.matches(host, qtype))
+            .map(|rule| rule.action)
+    }
+
+    pub(crate) fn response_fake_ip(&self, host: &str, qtype: u16) -> Option<IpAddr> {
+        match qtype {
+            1 => self.fakeip_v4.as_ref().map(|pool| pool.lookup(host)),
+            28 if self.ipv6 => self.fakeip_v6.as_ref().map(|pool| pool.lookup(host)),
+            _ => None,
+        }
+    }
+
     /// The global (main) upstream clients — exposed so config-layer tests
     /// can assert which adapters `#PROXY`-tagged nameserver entries
     /// captured.
@@ -358,32 +424,6 @@ fn clamp_ttl(raw: Duration) -> Duration {
     const MIN_TTL: Duration = Duration::from_secs(10);
     const MAX_TTL: Duration = Duration::from_secs(3600);
     raw.clamp(MIN_TTL, MAX_TTL)
-}
-
-fn url_to_plain_socketaddr(url: &NameServerUrl) -> SocketAddr {
-    match url {
-        NameServerUrl::Udp { addr, port } | NameServerUrl::Tcp { addr, port } => {
-            let ip = match addr {
-                HostOrIp::Ip(ip) => *ip,
-                HostOrIp::Host(_) => {
-                    unreachable!("default_ns hostname entries should have been rejected")
-                }
-            };
-            SocketAddr::new(ip, *port)
-        }
-        NameServerUrl::Tls { addr, .. } | NameServerUrl::Https { addr, .. } => {
-            let ip = match addr {
-                HostOrIp::Ip(ip) => *ip,
-                HostOrIp::Host(_) => {
-                    unreachable!("default_ns hostname entries should have been rejected")
-                }
-            };
-            SocketAddr::new(ip, 53)
-        }
-        NameServerUrl::RCode { .. } => {
-            unreachable!("rcode default-nameserver does not have a socket address")
-        }
-    }
 }
 
 /// Read the platform's configured recursive resolvers, used as bootstrap
@@ -702,8 +742,28 @@ fn encrypted_upstream_label(url: &NameServerUrl) -> Option<String> {
             port,
             path,
             sni,
+            h3,
         } => {
             let mut label = format!("https://{}{}", authority_label(addr, *port, 443), path);
+            match h3 {
+                H3Policy::Off => {}
+                H3Policy::Prefer => {
+                    label.push_str(crate::upstream::h3_parameter_separator(path));
+                    label.push_str("h3=prefer");
+                }
+                H3Policy::Force => {
+                    label.push_str(crate::upstream::h3_parameter_separator(path));
+                    label.push_str("h3=true");
+                }
+            }
+            if sni != &addr.to_string() {
+                label.push('#');
+                label.push_str(sni);
+            }
+            Some(label)
+        }
+        NameServerUrl::Quic { addr, port, sni } => {
+            let mut label = format!("quic://{}", authority_label(addr, *port, 853));
             if sni != &addr.to_string() {
                 label.push('#');
                 label.push_str(sni);
@@ -810,6 +870,7 @@ impl Resolver {
             use_hosts,
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy: None,
+            response_rules: Vec::new(),
             fallback_filter: None,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -919,7 +980,9 @@ impl Resolver {
             // when `X` happens to be a real proxy name. Warn loudly so the
             // user can switch to `?proxy=X`.
             let sni = match &entry.url {
-                NameServerUrl::Tls { sni, .. } | NameServerUrl::Https { sni, .. } => sni.as_str(),
+                NameServerUrl::Tls { sni, .. }
+                | NameServerUrl::Https { sni, .. }
+                | NameServerUrl::Quic { sni, .. } => sni.as_str(),
                 _ => continue,
             };
             if proxy_registry.contains_key(sni) {
@@ -979,7 +1042,12 @@ impl Resolver {
                     continue;
                 }
                 if first_encrypted_with_hostname.is_none()
-                    && matches!(url, NameServerUrl::Tls { .. } | NameServerUrl::Https { .. })
+                    && matches!(
+                        url,
+                        NameServerUrl::Tls { .. }
+                            | NameServerUrl::Https { .. }
+                            | NameServerUrl::Quic { .. }
+                    )
                 {
                     first_encrypted_with_hostname = Some(url.to_string());
                 }
@@ -1024,14 +1092,10 @@ impl Resolver {
                 default_ns
                     .iter()
                     .map(|ns| {
-                        let c = match ns {
-                            NameServerUrl::RCode { code, .. } => DnsClient::rcode(*code),
-                            NameServerUrl::Tcp { .. } => {
-                                DnsClient::tcp(url_to_plain_socketaddr(ns))
-                            }
-                            _ => DnsClient::udp(url_to_plain_socketaddr(ns)),
-                        };
-                        Arc::new(c.with_timeout(Duration::from_secs(3)))
+                        Arc::new(
+                            Self::build_resolver_client(ns, &HashMap::new(), None)
+                                .with_timeout(Duration::from_secs(3)),
+                        )
                     })
                     .collect()
             };
@@ -1101,6 +1165,7 @@ impl Resolver {
             use_hosts,
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy,
+            response_rules: Vec::new(),
             fallback_filter,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -1146,11 +1211,20 @@ impl Resolver {
         resolved: &HashMap<String, IpAddr>,
         proxy: Option<Arc<dyn meow_common::Proxy>>,
     ) -> Arc<DnsClient> {
+        Arc::new(Self::build_resolver_client(url, resolved, proxy))
+    }
+
+    fn build_resolver_client(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+    ) -> DnsClient {
         let (socket_addr, proxy_target) = match url {
             NameServerUrl::Udp { addr, port }
             | NameServerUrl::Tcp { addr, port }
             | NameServerUrl::Tls { addr, port, .. }
-            | NameServerUrl::Https { addr, port, .. } => {
+            | NameServerUrl::Https { addr, port, .. }
+            | NameServerUrl::Quic { addr, port, .. } => {
                 let proxy_target = match (addr, proxy.is_some()) {
                     (HostOrIp::Host(host), true) => Some((Arc::from(host.as_str()), *port)),
                     _ => None,
@@ -1189,7 +1263,7 @@ impl Resolver {
                     Some(p) => client.with_proxy(p),
                     None => client,
                 };
-                return Arc::new(client);
+                return client;
             }
         };
         let label = encrypted_upstream_label(url);
@@ -1210,17 +1284,46 @@ impl Resolver {
                     )
                 }
             }
-            NameServerUrl::Https { sni, path, .. } => {
-                #[cfg(feature = "encrypted")]
+            NameServerUrl::Https { sni, path, h3, .. } => {
+                #[cfg(feature = "quic-dns")]
                 {
+                    match h3 {
+                        H3Policy::Off => DnsClient::doh(socket_addr, sni, path),
+                        H3Policy::Prefer => DnsClient::doh3(socket_addr, sni, path),
+                        H3Policy::Force => DnsClient::doh3_force(socket_addr, sni, path),
+                    }
+                }
+                #[cfg(all(feature = "encrypted", not(feature = "quic-dns")))]
+                {
+                    let _ = h3;
+                    if h3.is_enabled() {
+                        panic!(
+                            "nameserver requests HTTP/3 (prefer-h3 / ?h3=) which requires \
+                            the 'quic-dns' Cargo feature; rebuild with --features quic-dns"
+                        );
+                    }
                     DnsClient::doh(socket_addr, sni, path)
                 }
                 #[cfg(not(feature = "encrypted"))]
                 {
-                    let _ = (sni, path);
+                    let _ = (sni, path, h3);
                     panic!(
                         "nameserver uses scheme 'https' which requires the 'encrypted' \
                         Cargo feature; rebuild with --features encrypted"
+                    )
+                }
+            }
+            NameServerUrl::Quic { sni, .. } => {
+                #[cfg(feature = "quic-dns")]
+                {
+                    DnsClient::doq(socket_addr, sni)
+                }
+                #[cfg(not(feature = "quic-dns"))]
+                {
+                    let _ = sni;
+                    panic!(
+                        "nameserver uses scheme 'quic' which requires the 'quic-dns' \
+                        Cargo feature; rebuild with --features quic-dns"
                     )
                 }
             }
@@ -1232,12 +1335,11 @@ impl Resolver {
             Some(label) => client.with_upstream_label(label),
             None => client,
         };
-        let client = match (proxy, proxy_target) {
+        match (proxy, proxy_target) {
             (Some(p), Some((host, port))) => client.with_proxy(p).with_proxy_target(host, port),
             (Some(p), None) => client.with_proxy(p),
             (None, _) => client,
-        };
-        Arc::new(client)
+        }
     }
 
     /// Resolve `host` to every enabled address.
@@ -1808,16 +1910,61 @@ impl Resolver {
         }
     }
 
-    /// The tier chain's raw outcome: the best `FamilySet` seen (always
-    /// non-positive at the return boundary — positives exit early) paired
-    /// with the most informative upstream failure observed anywhere along
-    /// the chain. `run_pipeline` caches the set and collapses the pair.
+    /// First-match-wins nameserver-policy lookup shared by the address
+    /// and generic pipelines: the matched entry plus the policy-wide
+    /// `exclusive` flag. Holding the returned `&PolicyEntry` across the
+    /// query awaits below is sound: policy entries are immutable for the
+    /// resolver's lifetime — a config reload swaps the whole `Resolver`
+    /// generation rather than mutating one — and the entry is `Sync`,
+    /// which `Arc<Resolver>` sharing across tasks already requires.
+    fn policy_match(&self, host: &str) -> Option<(&PolicyEntry, bool)> {
+        self.policy
+            .as_ref()
+            .and_then(|p| p.lookup(host).map(|entry| (entry, p.exclusive)))
+    }
+
+    /// A `debug!`/`conn_note!` pair for an exclusive match on a pool-less
+    /// entry: `query_pool_*` on an empty slice returns no answer and no
+    /// error, so without this line the query vanishes silently. Only
+    /// reachable through a programmatically-built policy — the config
+    /// builder hard-errors an entry with no valid nameservers (ADR-0002
+    /// Class A), and the non-exclusive arm needs no note: an empty pool
+    /// there is just a negative that falls through to the global tier.
+    fn note_empty_exclusive_pool(host: &str) {
+        debug!(
+            host,
+            "exclusive nameserver-policy entry has no nameservers; dropping the query"
+        );
+        conn_note!(
+            Dns,
+            "exclusive nameserver-policy for {host} has no nameservers — query dropped"
+        );
+    }
+
+    /// The tier chain's raw outcome: the best `FamilySet` seen paired
+    /// with the most informative upstream failure observed anywhere
+    /// along the chain — `run_pipeline` caches the set and collapses the
+    /// pair. The fall-through return below is always non-positive since
+    /// positives exit early; an `exclusive` policy match exits before
+    /// the chain even starts and may return a positive set directly.
     async fn pipeline_inner(
         &self,
         host: &str,
         want: QueryFamilies,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         debug!(host, ?want, "DNS lookup");
+
+        // An exclusive policy match owns the query end-to-end (mihomo
+        // `ipExchange` parity — upstream returns right after `matchPolicy`):
+        // no domain gate, no IP gate on its answers, no other tier.
+        let matched = self.policy_match(host);
+        if let Some((entry, true)) = matched {
+            conn_note!(Dns, "nameserver-policy exclusively handles {host}");
+            if entry.nameservers.is_empty() {
+                Self::note_empty_exclusive_pool(host);
+            }
+            return query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+        }
 
         // Domain-gate: skip primary entirely, go straight to fallback.
         if let Some(ff) = &self.fallback_filter {
@@ -1835,34 +1982,32 @@ impl Resolver {
         let mut upstream_err: Option<ClientError> = None;
 
         // Nameserver-policy lookup.
-        if let Some(policy) = &self.policy {
-            if let Some(entry) = policy.lookup(host) {
-                conn_note!(Dns, "nameserver-policy matched {host}");
-                let (set, err) = query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
-                upstream_err = prefer_errno(upstream_err, err);
-                if let Some(set) = set {
-                    if set.has_positive() {
-                        if self
-                            .fallback_filter
-                            .as_ref()
-                            .is_some_and(|ff| ff.ip_gated(&set.positive_ips()))
-                        {
-                            conn_note!(
-                                Dns,
-                                "fallback-filter rejects {}; asking the fallback servers",
-                                IpList(&set.positive_ips())
-                            );
-                            let (set, err) = self.query_fallback_set(host, want).await;
-                            return (set, prefer_errno(err, upstream_err));
-                        }
-                        return (Some(set), upstream_err);
+        if let Some((entry, _)) = matched {
+            conn_note!(Dns, "nameserver-policy matched {host}");
+            let (set, err) = query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+            upstream_err = prefer_errno(upstream_err, err);
+            if let Some(set) = set {
+                if set.has_positive() {
+                    if self
+                        .fallback_filter
+                        .as_ref()
+                        .is_some_and(|ff| ff.ip_gated(&set.positive_ips()))
+                    {
+                        conn_note!(
+                            Dns,
+                            "fallback-filter rejects {}; asking the fallback servers",
+                            IpList(&set.positive_ips())
+                        );
+                        let (set, err) = self.query_fallback_set(host, want).await;
+                        return (set, prefer_errno(err, upstream_err));
                     }
-                    if negative.is_none() {
-                        negative = Some(set);
-                    }
+                    return (Some(set), upstream_err);
                 }
-                // Policy negative: fall through to global nameservers.
+                if negative.is_none() {
+                    negative = Some(set);
+                }
             }
+            // Policy negative: fall through to global nameservers.
         }
 
         // Global nameservers (parallel, first-positive / first-definitive-negative).
@@ -1983,6 +2128,9 @@ impl Resolver {
     /// first pool answer wins outright — a negative rcode from a gated
     /// tier does not escalate to the next tier.
     ///
+    /// An `exclusive` policy match short-circuits all of it — domain gate
+    /// included — exactly like the address pipeline.
+    ///
     /// Skips the `ip_gated` fallback hop — the fallback-filter's IP-CIDR /
     /// GeoIP gates only apply to address records.
     pub async fn forward_generic(
@@ -1991,18 +2139,21 @@ impl Resolver {
         query_name: &Name,
         record_type: RecordType,
     ) -> Option<Message> {
+        let matched = self.policy_match(domain);
+        if let Some((entry, true)) = matched {
+            if entry.nameservers.is_empty() {
+                Self::note_empty_exclusive_pool(domain);
+            }
+            return query_pool_generic(&entry.nameservers, query_name, record_type).await;
+        }
         if let Some(ff) = &self.fallback_filter {
             if ff.domain_gated(domain) {
                 return self.try_fallback_generic(query_name, record_type).await;
             }
         }
-        if let Some(policy) = &self.policy {
-            if let Some(entry) = policy.lookup(domain) {
-                if let Some(l) =
-                    query_pool_generic(&entry.nameservers, query_name, record_type).await
-                {
-                    return Some(l);
-                }
+        if let Some((entry, _)) = matched {
+            if let Some(l) = query_pool_generic(&entry.nameservers, query_name, record_type).await {
+                return Some(l);
             }
         }
         if let Some(l) = query_pool_generic(&self.main, query_name, record_type).await {
@@ -2074,7 +2225,28 @@ impl Resolver {
         if self.use_hosts && self.hosts.search(host).is_some() {
             return false;
         }
-        (self.fakeip_v4.is_some() || self.fakeip_v6.is_some()) && !self.skipper_bypasses(host)
+        if self.response_rules.is_empty() {
+            return (self.fakeip_v4.is_some() || self.fakeip_v6.is_some())
+                && !self.skipper_bypasses(host);
+        }
+        [
+            (1, self.fakeip_v4.is_some()),
+            // The ordinary v4-only fake-IP path suppresses AAAA too
+            // (lookup_ipv6_local), even without an explicit fake-ip rule.
+            (
+                28,
+                self.ipv6 && (self.fakeip_v6.is_some() || self.fakeip_v4.is_some()),
+            ),
+        ]
+        .into_iter()
+        .any(|(qtype, enabled)| match self.response_action(host, qtype) {
+            // A forced family without a pool answers NODATA. Real hints
+            // must not bypass that decision, even if the other family was
+            // already suppressed by an earlier rule.
+            Some(ResponseAction::FakeIp) => true,
+            Some(ResponseAction::Forward) | None => enabled && !self.skipper_bypasses(host),
+            _ => false,
+        })
     }
 
     /// True if `ip` is an active fake-IP allocation (either family).
@@ -2138,6 +2310,12 @@ impl Resolver {
     /// device (loop-free capture — real IPs never re-enter the tun).
     pub fn fake_ip_v4_net(&self) -> Option<ipnet::IpNet> {
         self.fakeip_v4.as_ref().map(|p| p.ipnet())
+    }
+
+    /// The optional IPv6 fake-IP pool prefix. TUN main-table routes need
+    /// this too: Linux's policy rules capture host-originated traffic only.
+    pub fn fake_ip_v6_net(&self) -> Option<ipnet::IpNet> {
+        self.fakeip_v6.as_ref().map(|p| p.ipnet())
     }
 
     /// The v4 fake-IP pool gateway (network + 1, e.g. `198.18.0.1`), which
@@ -4276,6 +4454,107 @@ mod tests {
         (resolver, dials)
     }
 
+    /// An `exclusive` policy confines a matched query to the entry's pool
+    /// on both pipelines — the fallback-filter domain gate, the global
+    /// main pool and the fallback pool are all skipped (the empty entry
+    /// can never answer, so confinement shows up purely as an absence of
+    /// dials). Shared mode still reaches every tier, and a non-matching
+    /// host always reaches the main pool.
+    #[tokio::test]
+    async fn exclusive_policy_confines_address_and_generic_queries() {
+        let host = "internal.example";
+        let name = Name::from_ascii(host).unwrap();
+        for exclusive in [true, false] {
+            let (mut resolver, main_dials) = emfile_resolver_gated(None);
+            let mut policy = NameserverPolicy::new().with_exclusive(exclusive);
+            policy.insert_exact(
+                host.into(),
+                PolicyEntry {
+                    nameservers: vec![],
+                },
+            );
+            resolver.policy = Some(policy);
+            resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
+            assert_eq!(main_dials.swap(0, Ordering::SeqCst) == 0, exclusive);
+            resolver.forward_generic(host, &name, RecordType::TXT).await;
+            assert_eq!(main_dials.swap(0, Ordering::SeqCst) == 0, exclusive);
+
+            let (fallback, fallback_dials) = emfile_resolver_gated(None);
+            resolver.fallback = Some(fallback.main);
+            let mut domain = DomainTrie::new();
+            domain.insert(host, ());
+            resolver.fallback_filter = Some(FallbackFilter {
+                geoip_enabled: false,
+                geoip_code: String::new(),
+                ipcidr: vec![],
+                domain,
+                geoip_reader: None,
+            });
+            resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
+            assert_eq!(fallback_dials.swap(0, Ordering::SeqCst) == 0, exclusive);
+            // The domain gate skips the main pool entirely — either
+            // because the query went straight to the fallback (shared)
+            // or straight to the policy (exclusive); a regression that
+            // lets the main pool run shows up here for either flag.
+            assert_eq!(main_dials.swap(0, Ordering::SeqCst), 0);
+            resolver.forward_generic(host, &name, RecordType::TXT).await;
+            assert_eq!(fallback_dials.swap(0, Ordering::SeqCst) == 0, exclusive);
+            assert_eq!(main_dials.swap(0, Ordering::SeqCst), 0);
+
+            resolver
+                .pipeline_inner("unmatched.example", QueryFamilies::IPV4)
+                .await;
+            assert!(main_dials.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    /// `exclusive` owns a matched query end-to-end — mihomo `ipExchange`
+    /// parity — so the fallback-filter IP gate never sees its answer: a
+    /// positive reply is the verdict even when `ipcidr` would reject it.
+    /// The shared (non-exclusive) path escalates the same answer to the
+    /// fallback pool instead.
+    #[tokio::test]
+    async fn exclusive_policy_answer_ignores_fallback_ip_gate() {
+        let host = "internal.example";
+        let policy_ip = Ipv4Addr::new(10, 9, 9, 9);
+        let fallback_ip = Ipv4Addr::new(192, 0, 2, 9);
+        for exclusive in [true, false] {
+            let policy_upstream = one_shot_a_upstream(ResponseCode::NoError, Some(policy_ip)).await;
+            let fallback_upstream =
+                one_shot_a_upstream(ResponseCode::NoError, Some(fallback_ip)).await;
+            let (mut resolver, main_dials) = emfile_resolver_gated(None);
+            let mut policy = NameserverPolicy::new().with_exclusive(exclusive);
+            policy.insert_exact(
+                host.into(),
+                PolicyEntry {
+                    nameservers: vec![Arc::new(DnsClient::udp(policy_upstream))],
+                },
+            );
+            resolver.policy = Some(policy);
+            resolver.fallback = Some(vec![Arc::new(DnsClient::udp(fallback_upstream))]);
+            resolver.fallback_filter = Some(FallbackFilter {
+                geoip_enabled: false,
+                geoip_code: String::new(),
+                // The policy answer sits inside the gate — shared mode
+                // must discard it, exclusive must not.
+                ipcidr: vec!["10.0.0.0/8".parse().unwrap()],
+                domain: DomainTrie::new(),
+                geoip_reader: None,
+            });
+            let (set, err) = resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
+            let ips = set
+                .unwrap_or_else(|| panic!("a tier must answer the query: {err:?}"))
+                .positive_ips();
+            let expected = if exclusive { policy_ip } else { fallback_ip };
+            assert_eq!(ips, vec![IpAddr::V4(expected)], "exclusive={exclusive}");
+            assert_eq!(
+                main_dials.swap(0, Ordering::SeqCst),
+                0,
+                "the global tier must not run for a matched policy host"
+            );
+        }
+    }
+
     fn emfile_resolver() -> Resolver {
         emfile_resolver_gated(None).0
     }
@@ -4641,5 +4920,55 @@ mod tests {
             "fenced fallback must return exactly the enabled-family subset \
              of the system answer (v6 leaked if this differs)"
         );
+    }
+}
+
+#[cfg(all(test, feature = "encrypted"))]
+mod bootstrap_transport_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    async fn assert_tls_bootstrap(scheme: &str, suffix: &str) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolve = Resolver::new_with_bootstrap(
+            vec![NameServerUrl::parse("tls://bootstrap-target.invalid").unwrap()],
+            vec![],
+            vec![NameServerUrl::parse(&format!("{scheme}://127.0.0.1:{port}{suffix}")).unwrap()],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+            None,
+            None,
+        );
+        let observe = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut prefix = [0; 3];
+            socket.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(
+                &prefix[..2],
+                &[0x16, 0x03],
+                "expected a TLS handshake record"
+            );
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("configured encrypted bootstrap port was never contacted"),
+            _ = observe => {},
+            result = resolve => panic!(
+                "bootstrap completed before TLS transport was observed: {:?}",
+                result.map(|_| ())
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn dot_bootstrap_preserves_transport_and_port() {
+        assert_tls_bootstrap("tls", "#bootstrap.test").await;
+    }
+
+    #[tokio::test]
+    async fn doh_bootstrap_preserves_transport_and_port() {
+        assert_tls_bootstrap("https", "/dns-query#bootstrap.test").await;
     }
 }

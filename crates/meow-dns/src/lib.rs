@@ -3,13 +3,18 @@
 //! Caching resolver with IP-to-domain reverse mapping, optional FakeIP
 //! allocation, and a DNS server used by transparent proxy and TUN.
 
+pub mod answer_hook;
 pub mod cache;
 pub mod client;
 pub mod fakeip;
 pub mod host_resolver_hook;
 pub mod resolver;
+pub mod response_policy;
 pub mod server;
 pub mod upstream;
+
+#[cfg(feature = "quic-dns")]
+mod quic;
 
 pub use cache::{DnsCache, DnsCacheSnapshotEntry, ReverseSnapshotEntry};
 pub use client::{
@@ -20,5 +25,8 @@ pub use host_resolver_hook::ResolverHostHook;
 pub use resolver::{
     BootstrapError, FallbackFilter, HostEntry, NameserverPolicy, PolicyEntry, Resolver,
 };
-pub use server::{new_resolver_slot, BoundDnsServer, DnsServer, LocalAnswer, ResolverSlot};
-pub use upstream::{HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
+pub use server::{
+    new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
+    DnsOutboundCell, DnsServer, LocalAnswer, ResolverGen, ResolverSlot,
+};
+pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
