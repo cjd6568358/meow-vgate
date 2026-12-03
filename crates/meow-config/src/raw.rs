@@ -1369,6 +1369,25 @@ pub struct RawListener {
     pub gso: Option<serde_json::Value>,
     pub file_descriptor: Option<serde_json::Value>,
 
+    // ── FORK DELTA: server-side inbound listeners (meow-vgate) ──
+    // Declared BEFORE the upstream anytls block below: this field claims
+    // the shared `users:` YAML key (wire-shape renamed) so both the
+    // vless/vmess uuid-entry list and the anytls name→password map
+    // deserialize — the untagged enum tries the stream shape first, then
+    // the map. Without this, the upstream anytls field (typed
+    // `Vec<(String, String)>`) would swallow every `users:` key and a
+    // vless uuid list would fail to parse (upstream 0.30.0 collision).
+    #[cfg(feature = "server-inbound")]
+    #[serde(
+        untagged,
+        rename = "users",
+        skip_serializing_if = "skip_inbound_users_wire_serialization"
+    )]
+    pub inbound_users: Option<InboundUsersWire>,
+    // `allow-insecure` is NOT re-declared here: upstream's anytls field is
+    // the same `Option<bool>` shape and already claims the key, so the
+    // fork's vless/vmess entries share it (one field, both listener types).
+
     // ── anytls-listener fields (only meaningful when `type: anytls`) ──
     /// `users:` — username → password map, decoded as ordered pairs so
     /// duplicate YAML keys stay detectable instead of collapsing into a
@@ -1404,14 +1423,11 @@ pub struct RawListener {
     pub enable: Option<bool>,
 
     // ── FORK DELTA: server-side inbound listeners (meow-vgate) ──
-    // Only parsed when the `server-inbound` feature is on. Field names follow
-    // mihomo mainline exactly; `alterId` is camelCase in the wire config.
-    #[cfg(feature = "server-inbound")]
-    pub users: Option<Vec<RawInboundUser>>,
+    // `users` is claimed by the fork's `inbound_users` field above (shared
+    // wire shape); `allow-insecure` by upstream's anytls field. Only the
+    // keys unique to vless/vmess remain here.
     #[cfg(feature = "server-inbound")]
     pub ws_path: Option<String>,
-    #[cfg(feature = "server-inbound")]
-    pub allow_insecure: Option<bool>,
     #[cfg(feature = "server-inbound")]
     pub mkcp_config: Option<RawMkcpConfig>,
 
@@ -1505,6 +1521,46 @@ pub struct RawInboundUser {
     /// VMess legacy field; mihomo spells it `alterId` (camelCase).
     #[serde(rename = "alterId")]
     pub alter_id: Option<u16>,
+}
+
+/// FORK DELTA: wire shape of the shared `users:` key — vless/vmess carry
+/// a uuid-entry list, anytls carries a name→password map. Untagged so the
+/// same renamed field accepts both (declared before the upstream anytls
+/// field, which it supersedes while `server-inbound` is on).
+#[cfg(feature = "server-inbound")]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum InboundUsersWire {
+    Stream(Vec<RawInboundUser>),
+    Map(Vec<(String, String)>),
+}
+
+/// Skip the fork's wire field on serialization when it holds the anytls
+/// map shape — upstream's own `users` field (with its `ser_user_map`
+/// encoder) emits that one, so a persisted anytls entry must not carry
+/// the key twice. Stream-shaped (vless/vmess) entries serialize as-is.
+#[cfg(feature = "server-inbound")]
+fn skip_inbound_users_wire_serialization(wire: &Option<InboundUsersWire>) -> bool {
+    matches!(wire, Some(InboundUsersWire::Map(_)))
+}
+
+impl RawListener {
+    /// anytls `users:` view — the map half of the shared wire field when
+    /// `server-inbound` is on, upstream's own field otherwise. Keeps the
+    /// anytls builder free of feature forks at its call site.
+    pub fn anytls_users(&self) -> Option<&[(String, String)]> {
+        #[cfg(feature = "server-inbound")]
+        {
+            self.inbound_users.as_ref().and_then(|w| match w {
+                InboundUsersWire::Map(m) => Some(m.as_slice()),
+                InboundUsersWire::Stream(_) => None,
+            })
+        }
+        #[cfg(not(feature = "server-inbound"))]
+        {
+            self.users.as_deref()
+        }
+    }
 }
 
 /// FORK DELTA: mihomo spells `mkcp-config.congestion` as a bool (BBR toggle,
