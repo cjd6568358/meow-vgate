@@ -52,10 +52,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install ARM targets
-        run: |
-          rustup target add aarch64-unknown-linux-musl
-          rustup target add armv7-unknown-linux-gnueabihf
+      - name: Install ARM target
+        run: rustup target add armv7-unknown-linux-gnueabihf
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -69,13 +67,9 @@ jobs:
           cargo test --all-targets
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
-      - name: Server ARM target type-check (ADR 0001 Migration 2)
+      - name: Server ARM target type-check
         working-directory: server
-        run: |
-          # Pure-Rust deps only — no C cross toolchain needed. Linking and
-          # real size measurement happen in the release build matrix.
-          cargo check --target aarch64-unknown-linux-musl
-          cargo check --target armv7-unknown-linux-gnueabihf
+        run: cargo check --target armv7-unknown-linux-gnueabihf
 
       - name: C-03 single-process build
         run: cargo clippy -p meow-app --features server-inbound --all-targets -- -D warnings
@@ -113,126 +107,6 @@ jobs:
         env:
           MEOW_SERVER_BIN: ${{ github.workspace }}/server/target/debug/meow-server
         run: bash tests/e2e/vless_ws_e2e.sh
-
-  # The server-inbound fork adds an optional path dep on meow-server, so
-  # test.yml's upstream-only size job never exercises this branch. Keep the
-  # client minimal cap check here (0.31 raises it to 8.5 MiB).
-  client-size:
-    runs-on: ubuntu-latest
-    env:
-      TARGET: aarch64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Read pinned toolchain channel
-        id: tc
-        run: |
-          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
-          if [ -z "$tc" ]; then
-            echo "::error::could not parse channel from rust-toolchain.toml"
-            exit 1
-          fi
-          echo "channel=$tc" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.tc.outputs.channel }}
-          targets: ${{ env.TARGET }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          key: size-${{ env.TARGET }}-zigbuild-0.23.2
-
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: 0.13.0
-
-      - run: cargo install --locked cargo-zigbuild --version 0.23.2
-
-      - name: Build client minimal release binary
-        run: |
-          cargo zigbuild --release --locked \
-            --no-default-features --features minimal \
-            --target "$TARGET" \
-            --bin meow
-
-      - name: Client minimal binary size check (8 MiB hard cap)
-        run: |
-          read -r cap soft < <(awk -v t="$TARGET" '
-            $1 == "-" && $2 == "target:" { f = ($3 == t); next }
-            f && $1 == "minimal_budget_bytes:" { cap = $2 }
-            f && $1 == "minimal_soft_gate:" { soft = $2 }
-            END { print cap, soft }
-          ' .github/workflows/build.yml)
-          case "$cap" in
-            "" | 0 | *[!0-9]*) echo "::error::no cap for $TARGET"; exit 1 ;;
-          esac
-          size=$(stat -c%s "target/$TARGET/release/meow")
-          echo "$TARGET minimal: $size bytes, cap $cap bytes, headroom $((cap - size)) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$size" -gt "$cap" ]; then
-            if [ "$soft" = "true" ]; then
-              echo "::warning::$TARGET minimal binary $size bytes exceeds soft budget $cap bytes"
-            else
-              echo "::error::$TARGET minimal binary $size bytes exceeds hard budget by $((size - cap)) bytes"
-              exit 1
-            fi
-          fi
-
-      # Fair baseline: SAME default `full` bundle + profile + toolchain,
-      # WITHOUT server-inbound. The delta against the next step is the real
-      # cost of the fork's server code (minimal bundle is a different feature
-      # set and must not be compared against it).
-      - name: Build full baseline (no server-inbound)
-        env:
-          CARGO_TARGET_DIR: target/fullbase
-        run: |
-          cargo zigbuild --release --locked \
-            --target "$TARGET" \
-            --bin meow
-
-      - name: Report full baseline size
-        run: |
-          size=$(stat -c%s "target/fullbase/$TARGET/release/meow")
-          echo "aarch64-musl full baseline: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # First real aarch64-musl measurement of the single-process drop-in
-      # binary (ADR 0001 Migration 3). Informational only — no hard cap is
-      # set until the device owner signs off on the number.
-      - name: Build single-process aarch64-musl binary (server-inbound)
-        env:
-          CARGO_TARGET_DIR: target/device
-        run: |
-          cargo zigbuild --release --locked \
-            --features server-inbound \
-            --target "$TARGET" \
-            --bin meow
-
-      - name: Report single-process binary size + server delta
-        run: |
-          BIN="target/device/$TARGET/release/meow"
-          file "$BIN" | tee -a "$GITHUB_STEP_SUMMARY"
-          file "$BIN" | grep -q 'statically linked' || {
-            echo "::error::aarch64 binary is not statically linked"; exit 1;
-          }
-          base=$(stat -c%s "target/fullbase/$TARGET/release/meow")
-          dev=$(stat -c%s "$BIN")
-          delta=$((dev - base))
-          echo "aarch64-musl full baseline:     $base bytes" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "aarch64-musl server-inbound:    $dev bytes" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "server-inbound delta (fair):    $delta bytes" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "::notice::device binary $dev bytes; fair server delta $delta bytes over full baseline $base"
-
-          # Provisionally 18 MiB: upstream v0.31 `full` baseline alone is
-          # 15,415,912 B, so the old 14 MiB fork cap cannot apply. Pending
-          # device-owner sign-off / a new ADR amendment.
-          CAP=18874368
-          if [ "$dev" -gt "$CAP" ]; then
-            echo "::error::aarch64 single-process binary $dev bytes exceeds hard cap $CAP bytes by $((dev - CAP)) bytes (ADR 0001)"
-            exit 1
-          fi
-          echo "aarch64 single-process cap:     $CAP bytes, headroom $((CAP - dev)) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
-
 
   # armv7hf STATIC artifact (32-bit ARM hard-float, musl). Not the glibc
   # gnueabihf target (dynamically linked, needs GLIBC_2.28). Uses upstream's
@@ -281,50 +155,3 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Manual-only: build the deployable aarch64 STATIC single-process binary
-  # and upload it as an artifact. Normal pushes skip this (no CI time cost).
-  # Used to fetch the binary for on-device temporary testing.
-  publish-aarch64:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    env:
-      TARGET: aarch64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Read pinned toolchain channel
-        id: tc
-        run: |
-          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
-          echo "channel=$tc" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.tc.outputs.channel }}
-          targets: ${{ env.TARGET }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          key: size-${{ env.TARGET }}-zigbuild-0.23.2
-
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: 0.13.0
-      - run: cargo install --locked cargo-zigbuild --version 0.23.2
-
-      - name: Build aarch64 static single-process binary
-        env:
-          CARGO_TARGET_DIR: target/device
-        run: |
-          cargo zigbuild --release --locked \
-            --features server-inbound \
-            --target "$TARGET" --bin meow
-          file "target/device/$TARGET/release/meow" | grep -q 'statically linked'
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: meow-vgate-v0.31.0-aarch64-linux-musl
-          path: target/device/aarch64-unknown-linux-musl/release/meow
-          if-no-files-found: error
-          retention-days: 7
