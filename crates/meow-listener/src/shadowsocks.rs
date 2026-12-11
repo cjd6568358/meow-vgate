@@ -76,13 +76,6 @@ pub struct ShadowsocksListener {
     /// Keepalive posture applied to every accepted socket (see
     /// [`crate::keepalive`]); `enabled: false` writes no sockopts.
     tcp_keepalive: TcpKeepaliveConfig,
-    /// `listeners[].proxy`/`rule` — the named-listener route override
-    /// stamped onto every flow's `Metadata` (TCP and UDP).
-    route_override: Option<meow_common::InboundRouteOverride>,
-    /// `listeners[].routing-mark` — `SO_MARK` for the separately bound
-    /// UDP relay socket (the TCP listen socket is marked by the caller;
-    /// its mark cannot reach this one). Linux only.
-    routing_mark: Option<u32>,
 }
 
 impl ShadowsocksListener {
@@ -117,8 +110,6 @@ impl ShadowsocksListener {
             obfs,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
-            route_override: None,
-            routing_mark: None,
         })
     }
 
@@ -135,21 +126,6 @@ impl ShadowsocksListener {
     /// no keepalive `setsockopt` at all.
     pub fn with_tcp_keepalive(mut self, cfg: TcpKeepaliveConfig) -> Self {
         self.tcp_keepalive = cfg;
-        self
-    }
-
-    /// Install the named listener's `proxy:`/`rule:` route override —
-    /// stamped onto every flow's `Metadata` before routing.
-    pub fn with_route_override(mut self, ov: Option<meow_common::InboundRouteOverride>) -> Self {
-        self.route_override = ov;
-        self
-    }
-
-    /// `listeners[].routing-mark` for the UDP relay socket — the only
-    /// socket this listener binds itself (the caller marks the TCP
-    /// listen socket). Linux only; `None` writes no sockopt.
-    pub fn with_routing_mark(mut self, mark: Option<u32>) -> Self {
-        self.routing_mark = mark;
         self
     }
 
@@ -181,14 +157,6 @@ impl ShadowsocksListener {
         let udp_sock = shadowsocks::ProxySocket::bind(Arc::clone(&self.ctx), &udp_cfg)
             .await
             .map_err(|e| format!("udp bind failed: {e}"))?;
-        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-        if let Some(mark) = self.routing_mark {
-            use std::os::fd::AsRawFd;
-            meow_common::set_listener_socket_mark(udp_sock.as_raw_fd(), mark)
-                .map_err(|e| format!("routing-mark {mark}: {e} (SO_MARK needs CAP_NET_ADMIN)"))?;
-        }
-        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
-        let _ = self.routing_mark;
         info!(
             "Shadowsocks listener '{}' UDP on {} (cipher={})",
             self.name, bound, self.method
@@ -251,18 +219,8 @@ impl ShadowsocksListener {
             // session ID per relay session, so the relay draws from the
             // cipher context's CSPRNG instead of a plain counter.
             let session_ids = ServerSessionIds::new(Arc::clone(&self.ctx), self.method);
-            let route_override = self.route_override.clone();
             tokio::spawn(async move {
-                run_udp_relay(
-                    tunnel,
-                    udp_sock,
-                    session_ids,
-                    name,
-                    in_port,
-                    max_flows,
-                    route_override,
-                )
-                .await;
+                run_udp_relay(tunnel, udp_sock, session_ids, name, in_port, max_flows).await;
             });
         }
 
@@ -383,9 +341,8 @@ impl ShadowsocksListener {
 
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
-            let route_override = self.route_override.clone();
             tokio::spawn(async move {
-                handle_ss_conn(ss, peer, tunnel, name, in_port, route_override).await;
+                handle_ss_conn(ss, peer, tunnel, name, in_port).await;
                 drop(permit);
             });
         }
@@ -401,7 +358,6 @@ async fn handle_ss_conn<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'stati
     tunnel: Tunnel,
     in_name: String,
     in_port: u16,
-    route_override: Option<meow_common::InboundRouteOverride>,
 ) {
     // ProxyServerStream::handshake decrypts the SS header and returns the
     // SOCKS target address. Bound the wait so a silent peer can't hold a
@@ -427,7 +383,7 @@ async fn handle_ss_conn<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'stati
         }
     }
 
-    let metadata = build_metadata(peer, &target, &in_name, in_port, route_override.as_ref());
+    let metadata = build_metadata(peer, &target, &in_name, in_port);
     debug!("ss listener {} -> {}", peer, metadata.remote_address());
 
     let inner = tunnel.inner();
@@ -435,13 +391,7 @@ async fn handle_ss_conn<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'stati
 }
 
 /// Map an SS target `Address` + peer into a `Metadata` for the tunnel.
-fn build_metadata(
-    peer: SocketAddr,
-    target: &Address,
-    in_name: &str,
-    in_port: u16,
-    route_override: Option<&meow_common::InboundRouteOverride>,
-) -> Metadata {
+fn build_metadata(peer: SocketAddr, target: &Address, in_name: &str, in_port: u16) -> Metadata {
     let (host, dst_ip, dst_port) = match target {
         // Lowercase only when needed — `SmolStr::from` on an
         // already-lowercase name is inline (≤22 B) with no String
@@ -457,7 +407,7 @@ fn build_metadata(
         ),
         Address::SocketAddress(sa) => (SmolStr::default(), Some(sa.ip()), sa.port()),
     };
-    let mut metadata = Metadata {
+    Metadata {
         network: Network::Tcp,
         conn_type: ConnType::Shadowsocks,
         src_ip: Some(peer.ip()),
@@ -468,13 +418,7 @@ fn build_metadata(
         in_name: in_name.into(),
         in_port,
         ..Default::default()
-    };
-    // The named listener's `proxy:`/`rule:` override stamps before the
-    // route scan (upstream Additions order).
-    if let Some(ov) = route_override {
-        ov.apply(&mut metadata);
     }
-    metadata
 }
 
 // ──────────────────────────────── UDP relay ────────────────────────────────
@@ -749,7 +693,6 @@ async fn run_udp_relay<S>(
     in_name: String,
     in_port: u16,
     max_flows: usize,
-    route_override: Option<meow_common::InboundRouteOverride>,
 ) where
     S: DatagramSend + DatagramReceive + Send + Sync + 'static,
 {
@@ -814,7 +757,6 @@ async fn run_udp_relay<S>(
                     &in_name,
                     in_port,
                     max_flows,
-                    route_override.as_ref(),
                 ) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -962,7 +904,6 @@ fn handle_ss_udp_datagram<S>(
     in_name: &str,
     in_port: u16,
     max_flows: usize,
-    route_override: Option<&meow_common::InboundRouteOverride>,
 ) -> Result<bool, String>
 where
     S: DatagramSend + DatagramReceive + Send + Sync + 'static,
@@ -1034,14 +975,6 @@ where
         Address::SocketAddress(sa) => (SmolStr::default(), Some(sa.ip()), sa.port()),
     };
 
-    // The destination the client claimed, captured before
-    // `pre_handle_metadata` can clear `dst_ip` on a fake-IP rewrite: a
-    // flow committed to a `type: dns` leaf echoes this address as the
-    // reply source, never a resolved replacement (issue #974).
-    let claimed = dst_ip
-        .or_else(|| metadata_ip_literal(&host))
-        .map(|ip| SocketAddr::new(ip.to_canonical(), dst_port));
-
     // Provisional flow key — identical to the post-pipeline key for
     // every input that survives `pre_handle_metadata` unchanged: a
     // socket-address target canonicalizes, a domain-typed IP literal
@@ -1083,11 +1016,6 @@ where
         in_port,
         ..Default::default()
     };
-    // The named listener's `proxy:`/`rule:` override stamps before the
-    // fake-IP guard and the route scan (upstream Additions order).
-    if let Some(ov) = route_override {
-        ov.apply(&mut metadata);
-    }
 
     // Drop an unmapped fake-IP destination before it spawns a flow — a
     // stale-datagram flood would otherwise churn a spawn+evict per packet
@@ -1167,7 +1095,6 @@ where
         Arc::clone(sock),
         rx,
         metadata,
-        claimed,
         peer,
         reply_control,
         server_session,
@@ -1207,7 +1134,6 @@ async fn run_ss_udp_flow<S>(
     sock: Arc<shadowsocks::ProxySocket<S>>,
     mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
     mut metadata: Metadata,
-    claimed: Option<SocketAddr>,
     peer: SocketAddr,
     reply_control: UdpSocketControlData,
     server_session: Option<Arc<ServerSession>>,
@@ -1235,10 +1161,18 @@ async fn run_ss_udp_flow<S>(
     ) {
         return;
     }
-    // UDP keeps the eager pre_resolve (no lazy enrichment): transports
-    // dial `dst_ip` regardless of what the rules demand.
+    // UDP keeps the eager pre_resolve (no lazy enrichment): the writer
+    // needs a resolved dst_ip regardless of what the rules demand.
     inner.pre_resolve(&mut metadata).await;
-    let probed = inner.resolve_udp_dst(&mut metadata).await;
+    inner.resolve_udp_dst(&mut metadata).await;
+    let Some(dst_ip) = metadata.dst_ip else {
+        debug!(
+            "ss udp flow: dst_ip not resolved for {}",
+            metadata.remote_address()
+        );
+        return;
+    };
+    let dst_addr = SocketAddr::new(dst_ip, metadata.dst_port);
 
     // Taken before the dial so a flush landing mid-dial still ends the flow
     // (issue #695): its socket may predate the new outbound binding.
@@ -1248,43 +1182,19 @@ async fn run_ss_udp_flow<S>(
     // (issue #533 review) — block-scoped so a long-lived flow doesn't
     // retain a stale route table (or adapter/rule Arcs) for its whole
     // idle window.
-    let (conn, dst_addr): (Arc<dyn ProxyPacketConn>, SocketAddr) = {
-        // A `resolve_udp_dst` probe already produced the committed
-        // decision — use it so the direct-nameserver verdict and the
-        // route agree (issue #974).
-        let resolved = match probed {
-            Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
-        };
+    let conn: Arc<dyn ProxyPacketConn> = {
         let Some(ResolvedTarget {
             adapter: proxy,
             rule_name,
             rule_payload,
             route: _route,
-        }) = resolved
+        }) = inner.resolve_proxy(&metadata).await
         else {
             debug!(
                 "ss udp flow: no matching rule for {}",
                 metadata.remote_address()
             );
             return;
-        };
-        // A `type: dns` leaf never contacts the destination — its conn
-        // only echoes this addr back as the reply source, so mandatory
-        // pre-resolution must not gate it and the CLAIMED destination is
-        // what gets stamped (issue #974 review). Transports keep
-        // requiring `dst_ip` — they actually dial it.
-        let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
-            metadata.dns_udp_dst(claimed)
-        } else {
-            let Some(dst_ip) = metadata.dst_ip else {
-                debug!(
-                    "ss udp flow: dst_ip not resolved for {}",
-                    metadata.remote_address()
-                );
-                return;
-            };
-            SocketAddr::new(dst_ip, metadata.dst_port)
         };
         info!(
             "UDP {peer} --> {} match {} using {}",
@@ -1293,7 +1203,7 @@ async fn run_ss_udp_flow<S>(
             UsingProxy::new(proxy.as_ref(), &metadata)
         );
         match inner.dial_udp(proxy.as_ref(), &metadata).await {
-            Ok(conn) => (Arc::from(conn), dst_addr),
+            Ok(conn) => Arc::from(conn),
             Err(e) => {
                 debug!(
                     "ss udp flow to {dst_addr}: dial_udp via {}: {e}",
@@ -1375,66 +1285,37 @@ async fn run_ss_udp_flow<S>(
     // are being pumped".
     let _ = established.set(Arc::clone(&conn));
 
-    // Select on the whole writer future so a pending write_packet is
-    // cancelled when flush or reply-pump failure fires. Any payloads still
-    // queued in `rx` are discarded with the flow; SS UDP callers retry on
-    // the next datagram. Pattern mirrors the socks5_udp writer (PR #893).
-    let writer = async {
-        loop {
-            match rx.recv().await {
-                None => {
-                    // All senders dropped — flow evicted from the NAT table.
-                    debug!("ss udp flow to {dst_addr}: sender queue closed; flow evicted");
-                    break;
+    // Writer loop: drain the queue in FIFO order until the flow is evicted
+    // (all senders gone), the upstream write fails, or the reply pump dies
+    // (one-way conn — re-dial on next datagram, issue #514).
+    loop {
+        tokio::select! {
+            queued = rx.recv() => match queued {
+                Some(payload) => {
+                    if let Err(e) = conn.write_packet(&payload, &dst_addr).await {
+                        debug!("ss udp flow to {dst_addr}: upstream write: {e}");
+                        return;
+                    }
+                    last_activity_ms
+                        .store(monotonic_ms() as Uint, std::sync::atomic::Ordering::Relaxed);
                 }
-                Some(payload) => match conn.write_packet(&payload, &dst_addr).await {
-                    Ok(n) if n == payload.len() => {
-                        last_activity_ms
-                            .store(monotonic_ms() as Uint, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    Ok(n) => {
-                        // Short writes are not expected from any current
-                        // ProxyPacketConn implementation (datagram
-                        // semantics: the frame is either accepted whole or
-                        // rejected), but the trait contract allows it.
-                        // Retire the flow; the next datagram re-dials.
-                        debug!(
-                            "ss udp flow to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
-                            payload.len()
-                        );
-                        break;
-                    }
-                    Err(e) => {
-                        debug!("ss udp flow to {dst_addr}: upstream write: {e}; next datagram re-dials");
-                        break;
-                    }
-                },
+                None => return, // all senders dropped — flow evicted
+            },
+            done = &mut reply_task => {
+                let reason = match done {
+                    Ok(()) => "reply pump exited".to_string(),
+                    Err(e) => format!("reply pump task: {e}"),
+                };
+                debug!("ss udp flow to {dst_addr}: {reason}; next datagram re-dials");
+                return;
+            }
+            () = flush.flushed() => {
+                debug!("ss udp flow to {dst_addr}: outbound sessions flushed; next datagram re-dials");
+                let _ = conn.close();
+                return;
             }
         }
-    };
-    // No `biased;`: flush and reply_task failures are equally urgent and
-    // neither should starve the other. The writer arm completes naturally
-    // once the queue drains or a write error/short-write retires it.
-    tokio::select! {
-        () = flush.flushed() => {
-            debug!("ss udp flow to {dst_addr}: outbound sessions flushed; next datagram re-dials");
-        }
-        done = &mut reply_task => {
-            let reason = match done {
-                Ok(()) => "reply pump exited".to_string(),
-                Err(e) => format!("reply pump task: {e}"),
-            };
-            debug!("ss udp flow to {dst_addr}: {reason}; next datagram re-dials");
-        }
-        () = writer => {}
     }
-    // Close the conn regardless of which arm fired. If the writer arm was
-    // cancelled mid-write, stream-framed conns (snell, vless, trojan, …)
-    // have already set their `poisoned` flag via `PoisonOnIncomplete`, so
-    // subsequent reads from the reply task fail fast; `close` then tears
-    // down the socket. `_reply_guard` (AbortOnDrop) aborts the reply task
-    // after this point.
-    let _ = conn.close();
 }
 
 #[cfg(test)]
@@ -1539,7 +1420,6 @@ mod tests {
                 "ss",
                 8388,
                 8,
-                None,
             )
             .unwrap());
             assert!(
@@ -1570,7 +1450,6 @@ mod tests {
                 "ss",
                 8388,
                 8,
-                None,
             )
             .expect_err(host);
             assert!(err.contains("not a hostname"), "{host:?}: {err}");
@@ -1588,7 +1467,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
         assert_eq!(state.flows.len(), 1);
@@ -1677,7 +1555,6 @@ mod tests {
                 "ss",
                 8388,
                 8,
-                None,
             )
             .unwrap());
             // Wait for the flow's reply pump to come up — it is what holds
@@ -1740,7 +1617,6 @@ mod tests {
             "ss",
             8388,
             1,
-            None,
         );
         assert!(
             matches!(verdict, Ok(false)),
@@ -1764,7 +1640,6 @@ mod tests {
             "ss",
             8388,
             1,
-            None,
         )
         .unwrap());
         assert_eq!(state.flows.len(), 1);
@@ -1837,7 +1712,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
         let old_conn = flow_conn(&state, &key).await;
@@ -1859,7 +1733,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
 
@@ -1900,7 +1773,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap_err();
         assert!(err.contains("replay"), "A's window must persist: {err}");
@@ -1918,7 +1790,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
         assert_eq!(state.flows[&key].client_session_id, old_csid);
@@ -1951,7 +1822,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
 
@@ -1968,7 +1838,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap_err();
         assert!(err.contains("replay"), "unexpected drop reason: {err}");
@@ -1988,7 +1857,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
 
@@ -2006,7 +1874,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
         assert_eq!(state.flows.len(), 1, "the replay never touched the table");
@@ -2039,7 +1906,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
         let dead_flow_conn = flow_conn(&state, &key).await;
@@ -2073,7 +1939,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
         let redialed = flow_conn(&state, &key).await;
@@ -2116,7 +1981,6 @@ mod tests {
                 "ss",
                 8388,
                 8,
-                None,
             )
             .unwrap());
         }
@@ -2141,7 +2005,6 @@ mod tests {
             "ss",
             8388,
             8,
-            None,
         )
         .unwrap());
         assert_eq!(state.flows.len(), 2);

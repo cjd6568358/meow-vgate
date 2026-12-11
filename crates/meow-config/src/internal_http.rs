@@ -24,7 +24,7 @@ use meow_transport::Transport as _;
 use smol_str::SmolStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -36,9 +36,10 @@ const MAX_REDIRECTS: u8 = 5;
 /// (BaoLianDeng#79: config update froze the app until force quit).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const USER_AGENT: &str = concat!("clash.meta/", env!("CARGO_PKG_VERSION"));
 pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB hard ceiling
+/// Headroom on top of the body cap for the status line + headers.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 
 /// Header names this client writes itself or that frame the request, so a
 /// user-supplied entry with one of these names is dropped instead of emitted
@@ -94,11 +95,12 @@ fn is_valid_header_name(name: &str) -> bool {
 /// A valid header field value per RFC 9110/Go's `ValidHeaderFieldValue`:
 /// SP, HTAB, and any byte in the visible range plus 0x80..=0xFF (obs
 /// latin-1 values are tolerated, matching Go); every other CTL (including
-/// CR/LF, 0x00-0x08, 0x0A-0x1F, DEL) is rejected. Shared with `global-ua`
-/// validation as [`meow_common::is_valid_http_header_value`].
+/// CR/LF, 0x00-0x08, 0x0A-0x1F, DEL) is rejected.
 #[inline]
 fn is_valid_header_value(value: &str) -> bool {
-    meow_common::is_valid_http_header_value(value)
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b'\x20'..=b'\x7e').contains(&b) || b >= 0x80)
 }
 
 /// Resolve a `proxy:`-style download-proxy field against the published route
@@ -219,7 +221,7 @@ async fn fetch_capped(
     limit: usize,
     direct_fallback: bool,
 ) -> Result<Response> {
-    let mut current = Url::parse(url).map_err(|e| anyhow!("invalid URL: {e}"))?;
+    let mut current = Url::parse(url).map_err(|e| anyhow!("invalid URL '{url}': {e}"))?;
     let mut headers = headers.to_vec();
     for attempt in 0..=MAX_REDIRECTS {
         match fetch_one(&current, proxy, &headers, limit).await {
@@ -227,7 +229,7 @@ async fn fetch_capped(
             Ok(Outcome::Redirect(next)) => {
                 let next = current
                     .join(&next)
-                    .map_err(|e| anyhow!("bad redirect Location: {e}"))?;
+                    .map_err(|e| anyhow!("bad redirect Location '{next}': {e}"))?;
                 if current.origin() != next.origin() {
                     headers.retain(|(name, _)| {
                         ![
@@ -257,7 +259,7 @@ async fn fetch_capped(
             }
         }
     }
-    bail!("too many redirects (> {MAX_REDIRECTS})")
+    bail!("too many redirects (> {MAX_REDIRECTS}) starting from {url}")
 }
 
 enum Outcome {
@@ -297,15 +299,15 @@ async fn fetch_one(
     let is_https = match scheme {
         "https" => true,
         "http" => false,
-        other => bail!("unsupported URL scheme '{other}'"),
+        other => bail!("unsupported URL scheme '{other}': {url}"),
     };
     let host = url
         .host_str()
-        .ok_or_else(|| anyhow!("URL has no host"))?
+        .ok_or_else(|| anyhow!("URL has no host: {url}"))?
         .to_string();
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| anyhow!("URL has no port"))?;
+        .ok_or_else(|| anyhow!("URL has no port: {url}"))?;
     let path_and_query = match url.query() {
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_string(),
@@ -381,8 +383,7 @@ async fn fetch_one(
     );
     if !has_custom_ua {
         request.push_str("User-Agent: ");
-        // `global-ua` when set, else clash.meta/<version> (issue #974).
-        request.push_str(&meow_common::effective_user_agent());
+        request.push_str(USER_AGENT);
         request.push_str("\r\n");
     }
     for (name, value) in headers {
@@ -439,52 +440,45 @@ fn host_header(host: &str, port: u16, is_https: bool) -> String {
 
 async fn read_response<S>(stream: &mut S, limit: usize) -> Result<Outcome>
 where
-    S: AsyncRead + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(stream);
-    tokio::time::timeout(READ_TIMEOUT, read_response_inner(&mut reader, limit))
+    // Read until EOF with a wall-clock timeout. Connection: close means
+    // the server signals end-of-body by closing the socket. The read cap is
+    // the body cap plus header headroom; the exact body-size checks happen
+    // in `parse_response` once the framing is known.
+    let read_cap = limit.saturating_add(MAX_HEADER_BYTES);
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let read = async {
+        let mut tmp = [0u8; 16 * 1024];
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            if buf.len() + n > read_cap {
+                bail!("response exceeds max body size ({limit} bytes)");
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Result::<()>::Ok(())
+    };
+    tokio::time::timeout(READ_TIMEOUT, read)
         .await
-        .map_err(|_| anyhow!("response read timed out after {READ_TIMEOUT:?}"))?
+        .map_err(|_| anyhow!("response read timed out after {READ_TIMEOUT:?}"))??;
+
+    parse_response(&buf, limit)
 }
 
-async fn read_response_inner(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    limit: usize,
-) -> Result<Outcome> {
-    let mut head = Vec::new();
-    let mut saw_status_line = false;
-    loop {
-        let remaining = MAX_HEADER_BYTES - head.len();
-        if remaining == 0 {
-            bail!("HTTP response headers exceed {MAX_HEADER_BYTES} bytes");
-        }
-        let start = head.len();
-        (&mut *reader)
-            .take(remaining as u64)
-            .read_until(b'\n', &mut head)
-            .await?;
-        let line = &head[start..];
-        if !line.ends_with(b"\n") {
-            if head.len() == MAX_HEADER_BYTES {
-                bail!("HTTP response headers exceed {MAX_HEADER_BYTES} bytes");
-            }
-            bail!("incomplete HTTP response (no header terminator)");
-        }
-        if !matches!(line, b"\r\n" | b"\n") {
-            saw_status_line = true;
-        } else if saw_status_line {
-            break;
-        }
-    }
-
+fn parse_response(buf: &[u8], limit: usize) -> Result<Outcome> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
     let parsed = resp
-        .parse(&head)
+        .parse(buf)
         .map_err(|e| anyhow!("response parse error: {e}"))?;
-    if parsed.is_partial() {
-        bail!("incomplete HTTP response (no header terminator)");
-    }
+    let body_start = match parsed {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => bail!("incomplete HTTP response (no header terminator)"),
+    };
     let status = resp
         .code
         .ok_or_else(|| anyhow!("response missing status code"))?;
@@ -500,9 +494,14 @@ async fn read_response_inner(
         bail!("HTTP {status} redirect without Location header");
     }
     if !(200..300).contains(&status) {
-        // Fetch errors reach provider logs and the logbook. An error page
-        // can echo subscription credentials or contain private provider data.
-        bail!("HTTP {status}");
+        let snippet: String = String::from_utf8_lossy(&buf[body_start..])
+            .chars()
+            .take(200)
+            .collect();
+        if snippet.is_empty() {
+            bail!("HTTP {status}");
+        }
+        bail!("HTTP {status}: {snippet}");
     }
     // A declared Content-Length above the cap is rejected outright (issue
     // #431) — a dishonest or huge value must not be trusted over the cap.
@@ -516,7 +515,6 @@ async fn read_response_inner(
             if declared > limit as u64 {
                 bail!("response exceeds max body size ({limit} bytes)");
             }
-            let declared = declared as usize;
             if content_length.is_some_and(|previous| previous != declared) {
                 bail!("conflicting Content-Length headers");
             }
@@ -531,6 +529,18 @@ async fn read_response_inner(
                     .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
             })
     });
+    let body = if chunked {
+        decode_chunked(&buf[body_start..], limit)?
+    } else {
+        let body = &buf[body_start..];
+        if content_length.is_some_and(|declared| declared != body.len() as u64) {
+            bail!("response body length does not match Content-Length");
+        }
+        if body.len() > limit {
+            bail!("response exceeds max body size ({limit} bytes)");
+        }
+        body.to_vec()
+    };
     let headers = resp
         .headers
         .iter()
@@ -539,102 +549,38 @@ async fn read_response_inner(
             Some((header.name.to_owned(), value.trim().to_owned()))
         })
         .collect();
-    let body = if chunked {
-        // Keep the wire-size bound as well as the decoded-body bound.
-        let remaining = limit.saturating_add(MAX_HEADER_BYTES) - head.len();
-        read_chunked_body(&mut reader.take(remaining as u64), limit).await?
-    } else {
-        let size = content_length.unwrap_or(limit);
-        let mut body = Vec::new();
-        append_body(reader, &mut body, size, size).await?;
-        if let Some(declared) = content_length {
-            // We request Connection: close. An EOF check also rejects
-            // bytes sent beyond the declared length.
-            if body.len() != declared || !reader.fill_buf().await?.is_empty() {
-                bail!("response body length does not match Content-Length");
-            }
-        } else if body.len() == limit && !reader.fill_buf().await?.is_empty() {
-            bail!("response exceeds max body size ({limit} bytes)");
-        }
-        body
-    };
     Ok(Outcome::Body(Response { body, headers }))
 }
 
-async fn append_body(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    body: &mut Vec<u8>,
-    size: usize,
-    limit: usize,
-) -> std::io::Result<()> {
-    let end = body.len() + size;
-    while body.len() < end {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            break;
-        }
-        let count = available.len().min(end - body.len());
-        let needed = body.len() + count;
-        if needed > body.capacity() {
-            // Grow as bytes arrive and clamp geometric growth to the cap.
-            let capacity = needed.max(body.capacity().saturating_mul(2).min(limit));
-            body.reserve_exact(capacity - body.len());
-        }
-        body.extend_from_slice(&available[..count]);
-        reader.consume(count);
-    }
-    Ok(())
-}
-
-async fn read_chunked_body(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    limit: usize,
-) -> Result<Vec<u8>> {
+fn decode_chunked(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    let mut line = Vec::new();
     loop {
-        line.clear();
-        (&mut *reader)
-            .take(MAX_CHUNK_LINE_BYTES as u64)
-            .read_until(b'\n', &mut line)
-            .await?;
-        let size_text = line
-            .strip_suffix(b"\r\n")
+        let line_end = input
+            .windows(2)
+            .position(|w| w == b"\r\n")
             .ok_or_else(|| anyhow!("incomplete chunk-size line"))?;
-        let size_text =
-            std::str::from_utf8(size_text).map_err(|e| anyhow!("non-UTF-8 chunk size: {e}"))?;
+        let size_text = std::str::from_utf8(&input[..line_end])
+            .map_err(|e| anyhow!("non-UTF-8 chunk size: {e}"))?;
         let size =
             usize::from_str_radix(size_text.split(';').next().unwrap_or_default().trim(), 16)
-                .map_err(|e| anyhow!("invalid chunk size: {e}"))?;
+                .map_err(|e| anyhow!("invalid chunk size '{size_text}': {e}"))?;
+        input = &input[line_end + 2..];
 
         if size == 0 {
-            break;
+            // A zero chunk is followed by optional trailers and a final CRLF.
+            if input == b"\r\n" || input.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(body);
+            }
+            bail!("incomplete chunked response trailers");
         }
-        if size > limit - body.len() {
+        if size > limit.saturating_sub(body.len()) {
             bail!("response exceeds max body size ({limit} bytes)");
         }
-        let end = body.len() + size;
-        append_body(reader, &mut body, size, limit).await?;
-        let mut crlf = [0; 2];
-        if body.len() != end {
+        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
             bail!("incomplete chunk data");
         }
-        reader.read_exact(&mut crlf).await?;
-        if crlf != *b"\r\n" {
-            bail!("incomplete chunk data");
-        }
-    }
-
-    // A zero chunk is followed by optional trailers and a final CRLF.
-    let mut trailers = reader.take(MAX_HEADER_BYTES as u64);
-    loop {
-        line.clear();
-        trailers.read_until(b'\n', &mut line).await?;
-        match line.as_slice() {
-            b"\r\n" => return Ok(body),
-            line if line.ends_with(b"\r\n") => {}
-            _ => bail!("incomplete chunked response trailers"),
-        }
+        body.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
     }
 }
 
@@ -658,31 +604,19 @@ mod tests {
     use super::*;
     use crate::test_support::{Dial, ScriptedProxy};
 
-    #[tokio::test]
-    async fn read_response_decodes_chunked_body_and_extensions() {
+    #[test]
+    fn parse_response_decodes_chunked_body_and_extensions() {
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;foo=bar\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n";
-        let (mut client, mut server) = tokio::io::duplex(response.len());
-        server.write_all(response).await.unwrap();
-        // The terminal chunk finishes the response even if the socket is
-        // still open.
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            read_response(&mut client, MAX_BODY_BYTES),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        match result {
+        match parse_response(response, MAX_BODY_BYTES).unwrap() {
             Outcome::Body(response) => assert_eq!(response.body, b"Wikipedia"),
             Outcome::Redirect(_) => panic!("unexpected redirect"),
         }
     }
 
-    #[tokio::test]
-    async fn read_response_keeps_header_fields_for_lookup() {
-        let mut response = &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSubscription-Userinfo:  upload=1; total=2 \r\nX-Dup: first\r\nx-dup: second\r\nX-Bin: \xff\r\n\r\nok"[..];
-        let Outcome::Body(response) = read_response(&mut response, MAX_BODY_BYTES).await.unwrap()
-        else {
+    #[test]
+    fn parse_response_keeps_header_fields_for_lookup() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSubscription-Userinfo:  upload=1; total=2 \r\nX-Dup: first\r\nx-dup: second\r\nX-Bin: \xff\r\n\r\nok";
+        let Outcome::Body(response) = parse_response(response, MAX_BODY_BYTES).unwrap() else {
             panic!("unexpected redirect");
         };
         assert_eq!(response.body, b"ok");
@@ -704,109 +638,10 @@ mod tests {
         assert_eq!(response.header("etag"), None);
     }
 
-    #[tokio::test]
-    async fn read_response_rejects_truncated_chunk() {
-        let mut response = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc"[..];
-        assert!(read_response(&mut response, MAX_BODY_BYTES).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn read_response_bounds_headers_chunk_lines_and_trailers() {
-        let oversized_headers = format!(
-            "HTTP/1.1 200 OK\r\nX-Header: {}\r\n\r\n",
-            "a".repeat(MAX_HEADER_BYTES)
-        );
-        let oversized_chunk_line = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;ext={}\r\n\r\n",
-            "a".repeat(MAX_CHUNK_LINE_BYTES)
-        );
-        let oversized_trailers = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: {}\r\n\r\n",
-            "a".repeat(MAX_HEADER_BYTES)
-        );
-        for response in [oversized_headers, oversized_chunk_line, oversized_trailers] {
-            assert!(read_response(&mut response.as_bytes(), MAX_BODY_BYTES)
-                .await
-                .is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn fetch_errors_omit_url_credentials() {
-        for (url, category) in [
-            (
-                "http://user:secret-password@127.0.0.1:invalid/private-token?token=query-secret",
-                "invalid URL",
-            ),
-            (
-                "file:///private-token?token=query-secret",
-                "unsupported URL scheme",
-            ),
-        ] {
-            let error = fetch_direct(url).await.unwrap_err();
-            assert!(error.to_string().contains(category), "{error}");
-            let diagnostic = format!("{error} {error:#} {error:?}");
-            for secret in ["secret-password", "private-token", "query-secret"] {
-                assert!(!diagnostic.contains(secret), "{diagnostic}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn fetch_status_errors_omit_response_content() {
-        for response in [
-            b"HTTP/1.1 403 body-secret\r\nContent-Length: 11\r\n\r\nbody-secret".as_slice(),
-            b"HTTP/1.1 503 Unavailable\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nbody-secret\r\n0\r\n\r\n".as_slice(),
-        ] {
-            let url = spawn_raw_http_server(response).await;
-            let error = fetch_direct(&url).await.unwrap_err();
-            let status = std::str::from_utf8(&response[9..12]).unwrap();
-            assert_eq!(error.to_string(), format!("HTTP {status}"));
-            assert!(!format!("{error:#} {error:?}").contains("body-secret"));
-        }
-    }
-
-    #[tokio::test]
-    async fn fetch_redirect_errors_omit_location() {
-        let url = spawn_raw_http_server(
-            b"HTTP/1.1 302 Found\r\nLocation: http://user:secret-password@127.0.0.1:invalid/private-token?token=query-secret\r\nContent-Length: 0\r\n\r\n",
-        )
-        .await;
-        let error = fetch_direct(&url).await.unwrap_err();
-        assert!(error.to_string().contains("bad redirect Location"));
-        let diagnostic = format!("{error} {error:#} {error:?}");
-        for secret in ["secret-password", "private-token", "query-secret"] {
-            assert!(!diagnostic.contains(secret), "{diagnostic}");
-        }
-    }
-
-    #[tokio::test]
-    async fn fetch_redirect_limit_omits_original_url() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/private-token?token=query-secret",
-            listener.local_addr().unwrap()
-        );
-        let server = tokio::spawn(async move {
-            for _ in 0..=MAX_REDIRECTS {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0u8; 1024];
-                let received = stream.read(&mut request).await.unwrap();
-                assert!(received > 0);
-                stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /private-token?token=query-secret\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-                stream.shutdown().await.unwrap();
-            }
-        });
-        let error = tokio::time::timeout(Duration::from_secs(5), fetch_direct(&url))
-            .await
-            .unwrap()
-            .unwrap_err();
-        server.await.unwrap();
-        assert!(error.to_string().contains("too many redirects"));
-        let diagnostic = format!("{error} {error:#} {error:?}");
-        for secret in ["private-token", "query-secret"] {
-            assert!(!diagnostic.contains(secret), "{diagnostic}");
-        }
+    #[test]
+    fn parse_response_rejects_truncated_chunk() {
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+        assert!(parse_response(response, MAX_BODY_BYTES).is_err());
     }
 
     // start_paused: tokio auto-advances the clock when every task is idle, so
@@ -883,17 +718,16 @@ mod tests {
         assert!(error.to_string().contains("does not match Content-Length"));
     }
 
-    #[tokio::test]
-    async fn content_length_framing_rejects_extra_bytes_and_conflicting_lengths() {
-        for mut response in [
+    #[test]
+    fn content_length_framing_rejects_extra_bytes_and_conflicting_lengths() {
+        for response in [
             &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nabc"[..],
             &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc"[..],
         ] {
-            assert!(read_response(&mut response, MAX_BODY_BYTES).await.is_err());
+            assert!(parse_response(response, MAX_BODY_BYTES).is_err());
         }
-        let mut response = &b"HTTP/1.1 200 OK\r\n\r\nabc"[..];
         assert!(
-            matches!(read_response(&mut response, MAX_BODY_BYTES).await.unwrap(), Outcome::Body(response) if response.body == b"abc")
+            matches!(parse_response(b"HTTP/1.1 200 OK\r\n\r\nabc", MAX_BODY_BYTES).unwrap(), Outcome::Body(response) if response.body == b"abc")
         );
     }
 

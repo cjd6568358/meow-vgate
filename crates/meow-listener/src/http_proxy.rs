@@ -1,8 +1,6 @@
 use crate::sniffer::SnifferRuntime;
 use base64::Engine;
-use meow_common::{
-    with_dial_timeout, AuthConfig, ConnType, InboundRouteOverride, Metadata, Network,
-};
+use meow_common::{with_dial_timeout, AuthConfig, ConnType, Metadata, Network};
 use meow_tunnel::{
     copy_bidirectional_buf_tracked_idle, route_inbound_tcp, MatchedRule, ResolvedTarget, Tunnel,
     UsingProxy, RELAY_BUF_SIZE,
@@ -17,11 +15,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each argument is an independent inbound-scoped value the \
-              handler forwards; bundling them only renames the list"
-)]
 pub async fn handle_http(
     tunnel: &Tunnel,
     mut stream: TcpStream,
@@ -30,7 +23,6 @@ pub async fn handle_http(
     auth: Option<&AuthConfig>,
     in_name: &str,
     in_port: u16,
-    route_override: Option<&InboundRouteOverride>,
 ) {
     if let Err(e) = handle_http_inner(
         tunnel,
@@ -40,7 +32,6 @@ pub async fn handle_http(
         auth,
         in_name,
         in_port,
-        route_override,
     )
     .await
     {
@@ -48,11 +39,6 @@ pub async fn handle_http(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each argument is an independent inbound-scoped value the \
-              handler forwards; bundling them only renames the list"
-)]
 async fn handle_http_inner(
     tunnel: &Tunnel,
     stream: &mut TcpStream,
@@ -61,7 +47,6 @@ async fn handle_http_inner(
     auth: Option<&AuthConfig>,
     in_name: &str,
     in_port: u16,
-    route_override: Option<&InboundRouteOverride>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Read the HTTP request line and headers in chunks until we find
     // \r\n\r\n. Reading one byte at a time costs ~100 syscalls per CONNECT;
@@ -206,11 +191,6 @@ async fn handle_http_inner(
             in_user: in_user.as_deref().map(Into::into),
             ..Default::default()
         };
-        // The named listener's `proxy:`/`rule:` override stamps before the
-        // sniff and the route scan (upstream Additions order).
-        if let Some(ov) = route_override {
-            ov.apply(&mut metadata);
-        }
 
         debug!("HTTP CONNECT to {}:{}", host, port);
 
@@ -254,23 +234,6 @@ async fn handle_http_inner(
         } else {
             (host, port)
         };
-        // A duplicated `Host` field makes the effective authority
-        // ambiguous (RFC 9110 §5.4 permits refusing it outright). The
-        // origin-form path refused it indirectly — `host_header` yields
-        // None for a dup, leaving an empty host for the hostname gate —
-        // but an absolute-form request carries its authority in the
-        // target, so the ambiguous pair was forwarded to the origin
-        // verbatim. Both forms now reject the same way here (issue #869).
-        if request
-            .headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case(b"host"))
-            .nth(1)
-            .is_some()
-        {
-            write_bad_request(stream).await?;
-            return Err("duplicate Host header".into());
-        }
         if !meow_common::is_valid_host(host) {
             write_bad_request(stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
@@ -291,11 +254,6 @@ async fn handle_http_inner(
             in_user: in_user.as_deref().map(Into::into),
             ..Default::default()
         };
-        // The named listener's `proxy:`/`rule:` override stamps before the
-        // sniff and the route scan (upstream Additions order).
-        if let Some(ov) = route_override {
-            ov.apply(&mut metadata);
-        }
 
         // For plain HTTP, sniff_http on the already-read buffer so IP-literal
         // destinations still benefit from Host-header routing.
@@ -367,11 +325,6 @@ async fn handle_http_inner(
                         // pipelined request back, and marks the final response close.
                         remote.write_all(&rewritten).await?;
                         let up = Arc::clone(_guard.counters());
-                        // The request head is upload too: written here, not
-                        // by the relay below (mihomo counts it as well).
-                        inner
-                            .stats
-                            .record_upload(&up, rewritten.len() as meow_common::atomic::Int);
                         let dn = Arc::clone(_guard.counters());
                         // Relay scratch buffers live on this plain-HTTP path's stack —
                         // zero per-relay heap allocation (ADR-0008). Declared here

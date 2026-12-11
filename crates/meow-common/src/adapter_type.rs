@@ -21,9 +21,6 @@ pub enum AdapterType {
     TrustTunnel,
     Anytls,
     Snell,
-    /// Userspace WireGuard outbound (issue #899): vendored boringtun noise
-    /// over a smoltcp TCP/IP stack, behind meow-proxy's `wireguard` feature.
-    WireGuard,
     /// Built-in nop adapter (`PASS`) — a matched rule is skipped silently
     /// by the match loop (upstream `C.Pass`).
     Pass,
@@ -34,14 +31,6 @@ pub enum AdapterType {
     /// Direct-dialing built-in named `COMPATIBLE` — upstream registers it
     /// as GLOBAL's default member (upstream `C.Compatible`).
     Compatible,
-    /// `type: rematch` control outbound (issue #974) — re-enters the rule
-    /// scan with `Metadata.rematch_name`/`special_rules` updated. Carries
-    /// no address and can never open a socket (upstream `C.Rematch`).
-    Rematch,
-    /// `type: dns` outbound (issue #974, upstream `C.Dns`) — answers the
-    /// flow's DNS payload from the kernel's own resolver; the nominal
-    /// destination is never contacted.
-    Dns,
 }
 
 impl fmt::Display for AdapterType {
@@ -65,12 +54,9 @@ impl fmt::Display for AdapterType {
             AdapterType::TrustTunnel => write!(f, "TrustTunnel"),
             AdapterType::Anytls => write!(f, "AnyTLS"),
             AdapterType::Snell => write!(f, "Snell"),
-            AdapterType::WireGuard => write!(f, "WireGuard"),
             AdapterType::Pass => write!(f, "Pass"),
             AdapterType::PassRule => write!(f, "PassRule"),
             AdapterType::Compatible => write!(f, "Compatible"),
-            AdapterType::Rematch => write!(f, "Rematch"),
-            AdapterType::Dns => write!(f, "Dns"),
         }
     }
 }
@@ -92,16 +78,6 @@ pub enum ConnType {
     Tuic,
     Hysteria2,
     Inner,
-    /// WireGuard inbound listener (`type: wireguard`): an inner TCP/UDP
-    /// flow terminated from a WG-encapsulated datagram. Serializes as
-    /// `"wireguard"` in `/connections` `metadata.type` (errata U4 —
-    /// pinned by an API test); the alias keeps the first shipped
-    /// spelling readable on deserialize.
-    #[serde(rename = "wireguard", alias = "WireGuard")]
-    WireGuard,
-    /// AnyTLS inbound listener (`type: anytls`): a per-SYN logical flow
-    /// demuxed out of an authenticated AnyTLS session.
-    Anytls,
 }
 
 impl fmt::Display for ConnType {
@@ -122,8 +98,6 @@ impl fmt::Display for ConnType {
             ConnType::Tuic => write!(f, "Tuic"),
             ConnType::Hysteria2 => write!(f, "Hysteria2"),
             ConnType::Inner => write!(f, "Inner"),
-            ConnType::WireGuard => write!(f, "WireGuard"),
-            ConnType::Anytls => write!(f, "AnyTLS"),
         }
     }
 }

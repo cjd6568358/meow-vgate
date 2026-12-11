@@ -158,10 +158,9 @@ async fn handle_connection(
     authenticate_client(&mut reader, &password_hash, &padding).await?;
     tracing::debug!("[Server] Client authenticated");
 
-    // Create callback channel for new streams — bounded like production
-    // `Session::new_inbound` (SYN admission refuses past the cap).
+    // Create callback channel for new streams
     let (stream_callback_tx, mut stream_callback_rx) =
-        tokio::sync::mpsc::channel::<Arc<crate::session::Stream>>(Session::STREAM_ACCEPT_QUEUE);
+        tokio::sync::mpsc::unbounded_channel::<Arc<crate::session::Stream>>();
 
     // Create server session
     let mut session = Session::new_server(reader, writer, padding);

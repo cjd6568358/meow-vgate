@@ -68,9 +68,6 @@ pub(super) mod flow {
         pub udp_timeout: Duration,
         pub in_name: String,
         pub in_port: u16,
-        /// The named listener's `proxy:`/`rule:` route override, shared
-        /// with every sibling flow (Arc bump per flow).
-        pub route_override: Option<Arc<meow_common::InboundRouteOverride>>,
     }
 
     /// Route `orig_dst` through the tunnel, dial the outbound, then pump
@@ -94,7 +91,6 @@ pub(super) mod flow {
             udp_timeout,
             in_name,
             in_port,
-            route_override,
         } = ctx;
         // The flow key and metadata dst are the ORIGINAL destination — which
         // may be a fake-IP — never the post-resolution address: two fake-IPs
@@ -111,10 +107,6 @@ pub(super) mod flow {
             in_port,
             ..Default::default()
         };
-        // The named listener's `proxy:`/`rule:` override stamps before
-        // the fake-IP guard and the route scan (upstream Additions order)
-        // — shared, not cloned: the ctx Arc is dead after this point.
-        metadata.special_route = route_override;
 
         let inner = tunnel.inner();
         if matches!(
@@ -123,11 +115,18 @@ pub(super) mod flow {
         ) {
             return Err("unmapped fake-ip destination".into());
         }
-        // UDP keeps the eager pre_resolve (no lazy enrichment): transports
-        // dial `dst_ip` regardless of what the rules demand — including
-        // after a fake-IP was rewritten back to a hostname.
+        // UDP keeps the eager pre_resolve (no lazy enrichment): the outbound
+        // packet API needs a resolved dst_ip regardless of what the rules
+        // demand — including after a fake-IP was rewritten back to a hostname.
         inner.pre_resolve(&mut metadata).await;
-        let probed = inner.resolve_udp_dst(&mut metadata).await;
+        inner.resolve_udp_dst(&mut metadata).await;
+        let Some(dst_ip) = metadata.dst_ip else {
+            return Err(format!(
+                "dst_ip not resolved for {}",
+                metadata.remote_address()
+            ));
+        };
+        let dst_addr = SocketAddr::new(dst_ip, metadata.dst_port);
 
         // Port 53 follows ordinary routing — no implicit DNS hijack here
         // (external rules feed queries to the standalone DNS server if
@@ -136,40 +135,17 @@ pub(super) mod flow {
         // flow dies and the datagrams drop; a UDP-incapable outbound errors
         // at dial. Either way datagrams are never silently diverted to
         // DIRECT.
-        // When `resolve_udp_dst` probed it produced the committed
-        // decision — use it so the direct-nameserver verdict and the
-        // route agree (issue #974).
-        let resolved = match probed {
-            Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
-        };
         let Some(meow_tunnel::ResolvedTarget {
             adapter: proxy,
             rule_name,
             rule_payload,
             route: _route,
-        }) = resolved
+        }) = inner.resolve_proxy(&metadata).await
         else {
             return Err(format!(
                 "no matching rule for {}",
                 metadata.remote_address()
             ));
-        };
-        // A `type: dns` leaf never contacts the destination — its conn only
-        // echoes this addr back as the reply source, so mandatory
-        // pre-resolution must not gate it and the ORIGINAL destination is
-        // what gets stamped (issue #974 review). Transports keep requiring
-        // `dst_ip` — they actually dial it.
-        let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
-            metadata.dns_udp_dst(Some(orig_dst))
-        } else {
-            let Some(dst_ip) = metadata.dst_ip else {
-                return Err(format!(
-                    "dst_ip not resolved for {}",
-                    metadata.remote_address()
-                ));
-            };
-            SocketAddr::new(dst_ip, metadata.dst_port)
         };
         info!(
             "UDP {client} --> {orig_dst} match {} using {}",
@@ -225,34 +201,10 @@ pub(super) mod flow {
                 queued = rx.recv() => match queued {
                     Some(data) => {
                         queued_bytes.fetch_sub(data.len(), Ordering::Relaxed);
-                        // Drive write_packet in a nested select! so idle
-                        // expiry, flush and a dead reply reader can cancel
-                        // a blocked write (PR #893 pattern: write_packet
-                        // must not park the flow's termination signals).
-                        let write_result = tokio::select! {
-                            () = &mut idle => break Ok(()), // idle-timeout during write
-                            () = flush.flushed() => break Ok(()), // flush during write
-                            done = &mut reply_task => break Err(match done {
-                                Ok(Err(e)) => e,
-                                Ok(Ok(())) => "downstream reader exited".into(),
-                                Err(e) => format!("downstream reader task: {e}"),
-                            }),
-                            r = conn.write_packet(&data, &dst_addr) => r,
-                        };
-                        match write_result {
-                            Ok(n) if n == data.len() => {
-                                idle.as_mut().reset(next_deadline(udp_timeout));
-                            }
-                            Ok(n) => {
-                                break Err(format!(
-                                    "upstream write {dst_addr}: short write {n}/{}",
-                                    data.len()
-                                ));
-                            }
-                            Err(e) => {
-                                break Err(format!("upstream write {dst_addr}: {e}"));
-                            }
+                        if let Err(e) = conn.write_packet(&data, &dst_addr).await {
+                            break Err(format!("upstream write {dst_addr}: {e}"));
                         }
+                        idle.as_mut().reset(next_deadline(udp_timeout));
                     }
                     // recv loop gone — listener shutdown.
                     None => break Ok(()),
@@ -361,9 +313,6 @@ mod linux {
         udp_timeout: Duration,
         in_name: String,
         in_port: u16,
-        /// Shared `proxy:`/`rule:` override carried into every spawned
-        /// flow's `FlowCtx`.
-        route_override: Option<Arc<meow_common::InboundRouteOverride>>,
         sweep_countdown: u32,
         /// Last time a flow-cap drop was `warn!`-logged — rate-limited so a
         /// saturated `max-connections` is visible at default log levels
@@ -378,7 +327,6 @@ mod linux {
             udp_timeout: Duration,
             in_name: String,
             in_port: u16,
-            route_override: Option<Arc<meow_common::InboundRouteOverride>>,
         ) -> Self {
             Self {
                 flows: HashMap::new(),
@@ -387,7 +335,6 @@ mod linux {
                 udp_timeout,
                 in_name,
                 in_port,
-                route_override,
                 sweep_countdown: SWEEP_INTERVAL,
                 cap_warned_at: None,
             }
@@ -508,7 +455,6 @@ mod linux {
                 udp_timeout: self.udp_timeout,
                 in_name: self.in_name.clone(),
                 in_port: self.in_port,
-                route_override: self.route_override.clone(),
             };
             spawn_flow(tunnel.clone(), rx, queued_bytes, self.reply_tx.clone(), ctx);
             true
@@ -835,7 +781,29 @@ mod linux {
         SocketAddr::new(IpAddr::V4(ip), u16::from_be(sa.sin_port))
     }
 
-    use super::super::is_safe_orig_dst;
+    /// Whether a kernel-recovered `orig_dst` is a plausible client
+    /// destination. Self-targeting: a datagram aimed at the listener's
+    /// own endpoint (stray direct traffic, or a deployer who also
+    /// steers OUTPUT) would otherwise self-reinject — the outbound
+    /// write lands back in this socket and each round spawns a fresh
+    /// flow until the cap. On a wildcard listen we cannot enumerate
+    /// local addresses, so ANY orig_dst sharing the listener port is
+    /// treated as self — a conservative over-block: a remote UDP
+    /// service on the same port number is unreachable through a
+    /// `0.0.0.0`-bound `udp: true` listener. Port 0, unspecified,
+    /// loopback, multicast, and broadcast can never be a real
+    /// LAN-client destination either.
+    fn is_safe_orig_dst(orig_dst: SocketAddr, local_addr: SocketAddr) -> bool {
+        let dst_ip = orig_dst.ip();
+        let self_target = orig_dst.port() == local_addr.port()
+            && (orig_dst == local_addr || local_addr.ip().is_unspecified());
+        !(orig_dst.port() == 0
+            || self_target
+            || dst_ip.is_unspecified()
+            || dst_ip.is_loopback()
+            || dst_ip.is_multicast()
+            || dst_ip == IpAddr::V4(Ipv4Addr::BROADCAST))
+    }
 
     /// Binds a spawned task's lifetime to a scope: when the owning task's
     /// frame is dropped (abort/cancellation — `run_udp` itself never
@@ -858,14 +826,6 @@ mod linux {
     /// failure still surfaces via the backoff-rate-limited `warn!`.
     /// Idle-flow eviction is lazy (channel-close observed on the next
     /// datagram, or the periodic sweep).
-    ///
-    /// `local_addrs` is the listener's interface-address snapshot — the
-    /// self-target half of `is_safe_orig_dst`; `None` keeps the
-    /// conservative same-port rule.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the listener's UDP knobs, passed once at task spawn"
-    )]
     pub async fn run_udp(
         tunnel: Tunnel,
         socket: UdpSocket,
@@ -873,20 +833,12 @@ mod linux {
         max_flows: usize,
         in_name: String,
         in_port: u16,
-        local_addrs: Option<Arc<std::collections::HashSet<IpAddr>>>,
-        route_override: Option<meow_common::InboundRouteOverride>,
     ) {
         let (reply_tx, reply_rx) = mpsc::channel::<ReplyMsg>(REPLY_QUEUE);
         let _dispatcher = AbortOnDrop(tokio::spawn(reply_dispatch(reply_rx)).abort_handle());
 
-        let mut dispatch = FlowDispatch::new(
-            reply_tx,
-            max_flows,
-            udp_timeout,
-            in_name.clone(),
-            in_port,
-            route_override.map(Arc::new),
-        );
+        let mut dispatch =
+            FlowDispatch::new(reply_tx, max_flows, udp_timeout, in_name.clone(), in_port);
         let mut buf = vec![0u8; DATAGRAM_BUF];
         let local_addr = socket
             .local_addr()
@@ -914,7 +866,7 @@ mod linux {
             };
             // Sanity-guard the recovered destination before it ever reaches
             // a flow — see `is_safe_orig_dst`.
-            if !is_safe_orig_dst(orig_dst, local_addr, local_addrs.as_deref()) {
+            if !is_safe_orig_dst(orig_dst, local_addr) {
                 debug!("tproxy UDP: dropping datagram to unsafe orig_dst {orig_dst}");
                 continue;
             }
@@ -939,7 +891,6 @@ mod linux {
                     Duration::from_secs(60),
                     "t".into(),
                     7894,
-                    None,
                 ),
                 reply_rx,
             )
@@ -1171,41 +1122,14 @@ mod linux {
             let local = "127.0.0.1:7895".parse::<SocketAddr>().unwrap();
             let wild = "0.0.0.0:7895".parse::<SocketAddr>().unwrap();
             let ok = "203.0.113.9:443".parse::<SocketAddr>().unwrap();
-            let none: Option<&std::collections::HashSet<IpAddr>> = None;
-            assert!(is_safe_orig_dst(ok, local, none));
-            assert!(is_safe_orig_dst(ok, wild, none));
-            // Self-target: exact endpoint, and — without an address
-            // snapshot — any same-port dst on wildcard (conservative).
-            assert!(!is_safe_orig_dst(local, local, none));
-            assert!(!is_safe_orig_dst(
-                "203.0.113.9:7895".parse().unwrap(),
-                wild,
-                none
-            ));
-            // With the interface snapshot, same-port self-target means a
-            // LOCAL address at the listener port — a remote service that
-            // merely shares the port number now passes.
-            let addrs: std::collections::HashSet<IpAddr> = ["192.0.2.1".parse::<IpAddr>().unwrap()]
-                .into_iter()
-                .collect();
-            let set = Some(&addrs);
-            assert!(!is_safe_orig_dst(
-                "192.0.2.1:7895".parse().unwrap(),
-                wild,
-                set
-            ));
-            assert!(is_safe_orig_dst(
-                "198.51.100.7:7895".parse().unwrap(),
-                wild,
-                set
-            ));
+            assert!(is_safe_orig_dst(ok, local));
+            assert!(is_safe_orig_dst(ok, wild));
+            // Self-target: exact endpoint, and any same-port dst on wildcard.
+            assert!(!is_safe_orig_dst(local, local));
+            assert!(!is_safe_orig_dst("203.0.113.9:7895".parse().unwrap(), wild));
             // Different-port dst on a specific bind is NOT self (but this
             // particular dst is loopback, so still filtered overall).
-            assert!(!is_safe_orig_dst(
-                "127.0.0.1:80".parse().unwrap(),
-                local,
-                none
-            ));
+            assert!(!is_safe_orig_dst("127.0.0.1:80".parse().unwrap(), local));
             // Port 0 / unspecified / multicast / broadcast.
             for bad in [
                 "203.0.113.9:0",
@@ -1213,7 +1137,7 @@ mod linux {
                 "224.0.0.1:53",
                 "255.255.255.255:53",
             ] {
-                assert!(!is_safe_orig_dst(bad.parse().unwrap(), wild, none), "{bad}");
+                assert!(!is_safe_orig_dst(bad.parse().unwrap(), wild), "{bad}");
             }
         }
     }
@@ -1253,53 +1177,31 @@ mod tests {
         reply_tx: mpsc::Sender<Vec<u8>>,
     }
 
-    /// Optional stalls on a produced conn: `write` parks `write_packet`
-    /// (a stalled upstream), `fail_read` fails `read_packet` (a dead
-    /// reply reader) — both wait on `Notify`s the test fires at will.
-    #[derive(Default, Clone)]
-    pub(super) struct ConnGates {
-        write: Option<Arc<Notify>>,
-        fail_read: Option<Arc<Notify>>,
-    }
-
     struct RecordingConn {
         writes: WriteLog,
         wrote: Arc<Notify>,
         closed: Arc<AtomicBool>,
         replies: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
-        gates: ConnGates,
     }
 
     #[async_trait]
     impl ProxyPacketConn for RecordingConn {
         async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
-            let recv = async {
-                let mut rx = self.replies.lock().await;
-                match rx.recv().await {
-                    Some(data) => {
-                        let n = data.len().min(buf.len());
-                        buf[..n].copy_from_slice(&data[..n]);
-                        Ok((n, "0.0.0.0:0".parse().unwrap()))
-                    }
-                    // The test stopped scripting replies — park until the
-                    // flow aborts this reader, never spin into an error storm.
-                    None => std::future::pending().await,
+            let mut rx = self.replies.lock().await;
+            match rx.recv().await {
+                Some(data) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok((n, "0.0.0.0:0".parse().unwrap()))
                 }
-            };
-            match &self.gates.fail_read {
-                None => recv.await,
-                Some(gate) => tokio::select! {
-                    v = recv => v,
-                    () = gate.notified() => Err(MeowError::Proxy("injected read failure".into())),
-                },
+                // The test stopped scripting replies — park until the flow
+                // aborts this reader, never spin into an error storm.
+                None => std::future::pending().await,
             }
         }
         async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> MeowResult<usize> {
             self.writes.lock().unwrap().push((buf.to_vec(), *addr));
             self.wrote.notify_one();
-            if let Some(gate) = &self.gates.write {
-                gate.notified().await;
-            }
             Ok(buf.len())
         }
         fn local_addr(&self) -> MeowResult<SocketAddr> {
@@ -1321,27 +1223,16 @@ mod tests {
         meta_log: Mutex<Vec<String>>,
         health: ProxyHealth,
         fail_dial: bool,
-        gates: ConnGates,
     }
 
     impl RecordingProxy {
         pub(super) fn new(fail_dial: bool) -> Arc<Self> {
-            Self::build(fail_dial, ConnGates::default())
-        }
-
-        /// Same as [`Self::new`] but produced conns honour `gates`.
-        pub(super) fn new_gated(fail_dial: bool, gates: ConnGates) -> Arc<Self> {
-            Self::build(fail_dial, gates)
-        }
-
-        fn build(fail_dial: bool, gates: ConnGates) -> Arc<Self> {
             Arc::new(Self {
                 dials: AtomicUsize::new(0),
                 conns: Mutex::new(Vec::new()),
                 meta_log: Mutex::new(Vec::new()),
                 health: ProxyHealth::new(),
                 fail_dial,
-                gates,
             })
         }
     }
@@ -1384,7 +1275,6 @@ mod tests {
                 wrote: Arc::clone(&conn.wrote),
                 closed: Arc::clone(&conn.closed),
                 replies: tokio::sync::Mutex::new(replies),
-                gates: self.gates.clone(),
             };
             self.conns.lock().unwrap().push(conn);
             Ok(Box::new(packet_conn))
@@ -1442,7 +1332,6 @@ mod tests {
             udp_timeout: Duration::from_secs(timeout_secs),
             in_name: "tproxy".into(),
             in_port: 7894,
-            route_override: None,
         }
     }
 
@@ -1577,7 +1466,6 @@ mod tests {
                 udp_timeout: Duration::from_secs(60),
                 in_name: "tproxy-fake".into(),
                 in_port: 7895,
-                route_override: None,
             },
         ));
 
@@ -1631,7 +1519,7 @@ mod tests {
 
     /// A `REJECT` verdict must route to the REJECT-named adapter — never a
     /// silent DIRECT fallback (the issue's hard requirement). The map key
-    /// is what `resolve_proxy_flow` looks up, so the recording stub stands in
+    /// is what `resolve_proxy` looks up, so the recording stub stands in
     /// for the real reject adapter; a DIRECT fallback leaves the dial
     /// counter at zero, while the reject path dials it exactly once and
     /// then parks on the drop conn until idle eviction.
@@ -1702,166 +1590,5 @@ mod tests {
         )
         .await
         .expect("idle eviction is a clean exit");
-    }
-
-    /// PR #900 review: a `write_packet` that never completes must not park
-    /// the flow's termination signals — an outbound-session flush ends the
-    /// flow immediately and closes the conn.
-    #[tokio::test(start_paused = true)]
-    async fn pending_write_does_not_block_flush() {
-        let gate = Arc::new(Notify::new());
-        let proxy = RecordingProxy::new_gated(
-            false,
-            ConnGates {
-                write: Some(Arc::clone(&gate)),
-                ..Default::default()
-            },
-        );
-        let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));
-        let (flow_tx, flow_rx) = mpsc::channel::<Vec<u8>>(flow::FLOW_QUEUE);
-        let (reply_tx, _reply_rx) = mpsc::channel::<flow::ReplyMsg>(8);
-        let queued = Arc::new(AtomicUsize::new(0));
-        let task = tokio::spawn(flow::relay_udp_flow(
-            tunnel.clone(),
-            flow_rx,
-            Arc::clone(&queued),
-            reply_tx,
-            ctx(3600),
-        ));
-
-        queued.fetch_add(6, Ordering::SeqCst);
-        flow_tx.send(b"parked".to_vec()).await.unwrap();
-        let conn = loop {
-            if let Some(c) = proxy.conns.lock().unwrap().first() {
-                break ConnHandle {
-                    writes: Arc::clone(&c.writes),
-                    wrote: Arc::clone(&c.wrote),
-                    closed: Arc::clone(&c.closed),
-                    reply_tx: c.reply_tx.clone(),
-                };
-            }
-            tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
-                .await
-                .expect("dial_udp never ran");
-        };
-        tokio::time::timeout(Duration::from_secs(2), conn.wrote.notified())
-            .await
-            .expect("write_packet never entered");
-
-        assert_eq!(tunnel.close_all_udp_sessions(), 1);
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("flush did not end the parked-write flow")
-            .expect("flow task panicked")
-            .expect("flow returned error");
-        assert!(conn.closed.load(Ordering::SeqCst));
-    }
-
-    /// Same gate, opposite signal: advancing the clock past `udp_timeout`
-    /// must evict the flow while `write_packet` is still parked.
-    #[tokio::test(start_paused = true)]
-    async fn pending_write_does_not_block_idle_eviction() {
-        let gate = Arc::new(Notify::new());
-        let proxy = RecordingProxy::new_gated(
-            false,
-            ConnGates {
-                write: Some(Arc::clone(&gate)),
-                ..Default::default()
-            },
-        );
-        let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));
-        let (flow_tx, flow_rx) = mpsc::channel::<Vec<u8>>(flow::FLOW_QUEUE);
-        let (reply_tx, _reply_rx) = mpsc::channel::<flow::ReplyMsg>(8);
-        let queued = Arc::new(AtomicUsize::new(0));
-        let task = tokio::spawn(flow::relay_udp_flow(
-            tunnel,
-            flow_rx,
-            Arc::clone(&queued),
-            reply_tx,
-            ctx(30),
-        ));
-
-        queued.fetch_add(6, Ordering::SeqCst);
-        flow_tx.send(b"parked".to_vec()).await.unwrap();
-        let conn = loop {
-            if let Some(c) = proxy.conns.lock().unwrap().first() {
-                break ConnHandle {
-                    writes: Arc::clone(&c.writes),
-                    wrote: Arc::clone(&c.wrote),
-                    closed: Arc::clone(&c.closed),
-                    reply_tx: c.reply_tx.clone(),
-                };
-            }
-            tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
-                .await
-                .expect("dial_udp never ran");
-        };
-        tokio::time::timeout(Duration::from_secs(2), conn.wrote.notified())
-            .await
-            .expect("write_packet never entered");
-
-        // Paused clock auto-advances: idle eviction fires during the parked
-        // write; regression (write holds the loop) shows up as the timeout.
-        tokio::time::timeout(Duration::from_secs(120), task)
-            .await
-            .expect("idle eviction did not end the parked-write flow")
-            .expect("flow task panicked")
-            .expect("flow returned error");
-        assert!(conn.closed.load(Ordering::SeqCst));
-    }
-
-    /// The `done = &mut reply_task` arm added in this batch: a dead
-    /// downstream reader during a parked write must surface immediately
-    /// (same error text the `up_rx` `None` arm produces), not on idle.
-    #[tokio::test(start_paused = true)]
-    async fn pending_write_does_not_block_reader_death() {
-        let gate = Arc::new(Notify::new());
-        let fail_read = Arc::new(Notify::new());
-        let proxy = RecordingProxy::new_gated(
-            false,
-            ConnGates {
-                write: Some(Arc::clone(&gate)),
-                fail_read: Some(Arc::clone(&fail_read)),
-            },
-        );
-        let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));
-        let (flow_tx, flow_rx) = mpsc::channel::<Vec<u8>>(flow::FLOW_QUEUE);
-        let (reply_tx, _reply_rx) = mpsc::channel::<flow::ReplyMsg>(8);
-        let queued = Arc::new(AtomicUsize::new(0));
-        let task = tokio::spawn(flow::relay_udp_flow(
-            tunnel,
-            flow_rx,
-            Arc::clone(&queued),
-            reply_tx,
-            ctx(3600),
-        ));
-
-        queued.fetch_add(6, Ordering::SeqCst);
-        flow_tx.send(b"parked".to_vec()).await.unwrap();
-        let conn = loop {
-            if let Some(c) = proxy.conns.lock().unwrap().first() {
-                break ConnHandle {
-                    writes: Arc::clone(&c.writes),
-                    wrote: Arc::clone(&c.wrote),
-                    closed: Arc::clone(&c.closed),
-                    reply_tx: c.reply_tx.clone(),
-                };
-            }
-            tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
-                .await
-                .expect("dial_udp never ran");
-        };
-        tokio::time::timeout(Duration::from_secs(2), conn.wrote.notified())
-            .await
-            .expect("write_packet never entered");
-
-        fail_read.notify_one();
-        let err = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("reader death did not end the parked-write flow")
-            .expect("flow task panicked")
-            .expect_err("a dead reader must surface as an error");
-        assert!(err.contains("downstream read"), "unexpected: {err}");
-        assert!(conn.closed.load(Ordering::SeqCst));
     }
 }

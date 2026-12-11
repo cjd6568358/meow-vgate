@@ -28,84 +28,13 @@ still used internally so rules and proxies can resolve names.
 | `default-nameserver` | list | `[]` | Bootstrap servers to resolve DoT/DoH hostnames |
 | `proxy-server-nameserver` | list | `[]` | Dedicated upstreams for proxy server hostnames; when unset they use `nameserver` |
 | `nameserver-policy` | map | — | Per-domain upstream routing |
-| `response-rules` | ordered list | `[]` | Query-type-specific local answers (meow extension) |
-| `nameserver-policy-exclusive` | bool | `false` | Confine policy-matched queries to that entry's upstreams |
 | `fallback-filter` | block | — | When to use `fallback` |
 | `fake-ip-range` | string | `198.18.0.1/16` | Fake-IP CIDR pool |
 | `fake-ip-filter` | list | `[]` | Domains excluded/included from FakeIP |
 | `fake-ip-filter-mode` | string | `blacklist` | `blacklist` or `whitelist` |
-| `prefer-h3` | bool | `false` | Let every `https://` upstream prefer HTTP/3, falling back to DoH over HTTP/2 or HTTP/1.1 |
 | `store-fake-ip` | bool | `false` | Persist the fake-IP map across restarts |
 | `use-hosts` | bool | `true` | Honor the top-level `hosts:` map |
 | `use-system-hosts` | bool | `true` | Merge the OS hosts file (`/etc/hosts`, or `%SystemRoot%\System32\drivers\etc\hosts` on Windows) |
-
-## Ordered response rules
-
-`dns.response-rules` is an opt-in meow extension for local DNS answers.
-Use `nameserver-policy` to select upstreams and `response-rules` to select
-the answer sent to a DNS client. The first matching rule wins, including
-`forward`. A query with no matching rule uses the ordinary pipeline.
-
-```yaml
-dns:
-  enable: true
-  enhanced-mode: fake-ip
-  nameserver: [1.1.1.1]
-  fake-ip-filter: [real.example.test]
-  response-rules:
-    - match: '+.example.test'
-      types: [HTTPS, SVCB]
-      action: nodata
-    - match: real.example.test
-      action: forward
-    - match: blocked.example.test
-      action: refused
-    - match: static.example.test
-      action: address
-      address: 192.0.2.7
-      ttl: 42
-    - match: '+.example.test'
-      action: fake-ip
-```
-
-`match` accepts the existing nameserver-policy domain patterns (exact,
-`+.`, `*.`, `.`), `geosite:` and `rule-set:` conditions. `'*'` matches
-every name. Matching uses loaded state synchronously. Rule providers
-use `domain` or `classical` behavior and inspect only domain conditions.
-Provider names are case-sensitive. Candidate configuration changes bind
-the candidate's provider objects; background refreshes are visible through
-those same objects.
-
-`types` is optional. Omission matches all query types; a supplied list must
-be nonempty. It accepts DNS type names such as `A`, `AAAA`, `HTTPS`, `SVCB`
-and `TXT`, or `TYPE<number>` for an arbitrary 16-bit type. Names are
-case-insensitive. `ANY` selects the literal ANY question type.
-
-| Action | Wire result |
-| --- | --- |
-| `nodata` | NOERROR with zero answers |
-| `refused` | REFUSED with zero answers |
-| `address` | One A or AAAA record of the configured family; every other query type gets NODATA. Requires `address`; `ttl` defaults to 60 seconds and may be zero. |
-| `fake-ip` | Allocate from the queried family's existing pool, overriding `fake-ip-filter`. An unavailable/disabled family gets NODATA. Generic types resume ordinary forwarding. Requires `enhanced-mode: fake-ip`. |
-| `forward` | Stop the rule scan and resume the ordinary pipeline, including its fake-IP filter, cache and upstream selection |
-
-Explicit hosts entries, including aliases, take priority for address
-questions. Response rules run next, ahead of IPv6 suppression, fake-IP,
-cache and upstream lookup. Packet validation precedes rule synthesis.
-Replies echo RD/CD and, for EDNS requests, DO with a version-0 OPT advertising
-1232 bytes. Duplicate OPT records get FORMERR and unsupported EDNS versions
-get BADVERS. Synthesized answers contain no relayed ECH/ALPN records;
-forwarded HTTPS/SVCB answers retain ADR-0013 hint filtering, including names
-forced into fake-IP by a rule.
-
-These rules apply to the UDP DNS listener and TUN DNS-hijack wire path.
-Outbound hostname resolution and `GET /dns/query` use the resolver pipeline
-directly. This keeps proxy-server bootstrap free of synthesized fake-IP
-addresses and makes the API endpoint an upstream diagnostic.
-
-Invalid actions, types, action fields, missing providers and unavailable
-geosite databases fail configuration loading. A rejected reload retains the
-live resolver and its rules. Reordering rules triggers a resolver rebuild.
 
 ## Upstream formats
 
@@ -116,57 +45,13 @@ Each `nameserver` / `fallback` entry is a server URL:
 | `8.8.8.8` or `udp://8.8.8.8:53` | DNS over UDP | 53 |
 | `tcp://8.8.8.8:53` | DNS over TCP | 53 |
 | `tls://1.1.1.1:853#cloudflare-dns.com` | DoT (SNI after `#`) | 853 |
-| `https://1.1.1.1/dns-query#cloudflare-dns.com` | DoH (HTTP/2 or HTTP/1.1, as the server picks) | 443 |
-| `https://dns.google/dns-query?h3=true` | DoH over HTTP/3 only | 443 |
-| `quic://dns.adguard.com#dns.adguard.com` | DoQ (RFC 9250) | 853 |
+| `https://1.1.1.1/dns-query#cloudflare-dns.com` | DoH | 443 |
 | `rcode://REFUSED` | Synthetic error (testing) | — |
 
-An encrypted entry takes `?proxy=NAME` to tunnel the exchange through a proxy, and
-`?h3=` on `https://` entries. `#` is the SNI override, as everywhere in meow-rs.
-
-DoH speaks HTTP/2 through the `dns-doh-h2` feature (in the `full` bundle, out of `minimal`
-for binary size). Without it DoH offers only `http/1.1`, so a server that answers only over
-HTTP/2 (Yandex DNS, for one) does not work from a `minimal` build.
-
-## DoQ and DoH over HTTP/3
-
-Both ride `quiche` on the same vendored BoringSSL as the rest of the process, so there is
-no second crypto library and the certificate decision is the shared one (Mozilla roots,
-`additional-roots`-free in production).
-
-```yaml
-dns:
-  enable: true
-  # Preferred: one flag for every HTTPS upstream.
-  prefer-h3: true
-  nameserver:
-    - quic://dns.adguard.com            # DoQ, port 853
-    - https://1.1.1.1/dns-query         # h3 first (prefer-h3), DoH fallback
-    - https://dns.google/dns-query?h3=true   # h3 only, no fallback
-    - https://cloudflare-dns.com/dns-query?h3=false  # opts out of prefer-h3
-```
-
-- **DoQ** follows RFC 9250: one bidirectional stream per query, the message
-  length-prefixed like DNS over TCP, and the transaction ID set to `0` on the wire. One
-  QUIC connection serves every query and is re-dialed transparently after an idle
-  timeout, a peer close or `POST /cache/dns/flush`-adjacent connection resets.
-- **DoH3** is RFC 8484 over HTTP/3: one `POST` per query, `application/dns-message` both
-  ways, `:status 200` required.
-- **`prefer-h3` vs `?h3=true`.** The global flag means *prefer*: HTTP/3 is tried first
-  and the query falls back to HTTP/2 / HTTP/1.1 DoH when the QUIC exchange fails, with the failed
-  handshake parked for ten minutes so a server without HTTP/3 does not cost a handshake
-  timeout per query. `?h3=true` is mihomo's per-entry spelling and means *HTTP/3 only* —
-  no fallback. `?h3=prefer` opts a single entry into the fallback behaviour without the
-  global flag, and `?h3=false` turns the entry back off.
-- **`?proxy=`.** A proxied DoQ/DoH3 upstream dials the adapter's UDP association; an
-  adapter that cannot carry UDP fails the exchange instead of leaking around the chain.
-  The `server` must be an **IP literal** in that case: a proxied hostname is resolved by
-  the adapter, so the QUIC peer address is unknown until after the handshake — the config
-  is refused at load rather than hanging every query.
-- **Builds.** The transports live behind the `dns-quic` Cargo feature (in the `full`
-  bundle, out of `minimal` for binary size). A config that asks for `quic://`, `?h3=` or
-  `prefer-h3` on a build without it is a load error naming the feature — never a silent
-  downgrade to plain DoH.
+::: warning DoQ not yet supported
+DNS-over-QUIC (`quic://`) is not implemented and is rejected at parse time. Use DoT or
+DoH instead.
+:::
 
 ## Enhanced modes
 
@@ -199,14 +84,6 @@ dns:
 (or `classical`, in which case only its domain rules are matched); an `ipcidr` provider or
 a missing provider is a config error. The matcher reads the provider live, so background
 refreshes apply automatically.
-
-`nameserver-policy-exclusive: true` makes a match terminal: the entry's upstreams
-answer or the query fails — no `fallback-filter` gates (including the `ipcidr`/GeoIP
-answer check) and no `nameserver`/`fallback:` escalation, the same ordering mihomo
-gives a policy hit. It also applies to `direct-nameserver` lookups when
-`direct-nameserver-follow-policy` is on. The default `false` keeps the tiered
-behaviour: a policy negative falls through to `nameserver`, and a policy answer the
-fallback filter rejects goes to `fallback:`.
 
 ## Fallback filter
 

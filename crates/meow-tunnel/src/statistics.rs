@@ -23,7 +23,7 @@ use meow_common::conn_notes::ConnNotes;
 pub use meow_common::traffic::ProxyTraffic;
 use meow_common::traffic::ProxyTrafficSource;
 use meow_common::traffic_ledger::{self, Route};
-use meow_common::{Metadata, ProcessInfo, ProcessLookupMode, ProcessLookupPolicy, Proxy};
+use meow_common::{Metadata, Proxy};
 use parking_lot::Mutex;
 use serde::Serialize;
 use smallvec::SmallVec;
@@ -111,43 +111,15 @@ struct LedgerTag {
     settled_download: AtomicI,
 }
 
-/// What [`LedgerTag::new`] cannot settle inline for a flow's app: the
-/// socket a queued [`app_lookup`] scan resolves, a memoized owner whose
-/// locality only the worker's interface read settles, or the flow memo's
-/// in-flight routing scan to follow instead — one OS walk per flow
-/// (issue #974).
-enum AppLookup {
-    Scan(SocketAddr),
-    /// A memoized owner whose source's locality is undecided inline —
-    /// Tun/Redir/TProxy inbounds also carry other hosts' traffic, so the
-    /// worker's `LocalAddresses` gate decides, exactly as for a queued
-    /// scan.
-    Confirm(SocketAddr, ProcessInfo),
-    FollowFlow(SocketAddr),
-}
-
 impl LedgerTag {
     /// The tag of a flow to `metadata`'s destination through `route`, or
     /// `None` while the ledger is off or the flow has no leaf; with the
-    /// work naming its app when that is not settled inline.
-    ///
-    /// `policy` is the tunnel's live `find-process-mode`: a supplied
-    /// app names the flow even under `off` — it costs no scan; `off`
-    /// files nothing else and queues no scan at all; `always` reuses the
-    /// outcome the pre-dispatch lookup already stored in the flow's memo
-    /// — a miss included — instead of submitting a duplicate scan
-    /// (issue #974). A memo hit is filed only when the source proves this
-    /// host's — the same locality gate a queued scan passes on the
-    /// worker, deferred there when [`app_lookup::local_socket`] cannot
-    /// settle it inline — so a LAN client's wildcard-table hit cannot
-    /// misattribute the flow to a local app. Under `strict` the opt-in
-    /// ledger app lookup is unchanged.
+    /// socket whose owner names its app when that takes a lookup.
     fn new(
         metadata: &Metadata,
         udp: bool,
         route: impl FnOnce() -> Option<Route>,
-        policy: &ProcessLookupPolicy,
-    ) -> Option<(Self, Option<AppLookup>)> {
+    ) -> Option<(Self, Option<SocketAddr>)> {
         if !traffic_ledger::enabled() {
             return None;
         }
@@ -165,46 +137,14 @@ impl LedgerTag {
         if !traffic_ledger::apps() {
             let _ = app.set(SmolStr::default());
         } else if !metadata.process.is_empty() || !metadata.process_path.is_empty() {
-            // Inbound-supplied attribution — filed under `off` too: it
-            // costs no scan.
             let _ = app.set(traffic_ledger::app_name(
                 &metadata.process,
                 &metadata.process_path,
             ));
-        } else if policy.get() == ProcessLookupMode::Off {
-            let _ = app.set(SmolStr::default());
-        } else if let Some(info) = metadata.flow_lookup.process_outcome() {
-            // The flow's pre-dispatch scan already ran (`always`, or a
-            // probe's `strict` scan): reuse its outcome — a hit names the
-            // app even when the fields were not written back, a miss files
-            // none. No second socket-table walk for one flow. The hit
-            // files only for a source of this host, the same locality gate
-            // a queued scan passes on the worker: loopback settles inline;
-            // Tun/Redir/TProxy carry other hosts' traffic too, so their
-            // read defers to the worker's interface list.
-            match (info, app_lookup::local_socket(metadata)) {
-                (Some(info), Some(local)) if local.ip().is_loopback() => {
-                    let _ = app.set(traffic_ledger::app_name(&info.name, &info.path));
-                }
-                (Some(info), Some(local)) => {
-                    lookup = Some(AppLookup::Confirm(local, info.clone()));
-                }
-                _ => {
-                    let _ = app.set(SmolStr::default());
-                }
-            }
         } else {
-            match app_lookup::local_socket(metadata) {
-                // A routing scan on this flow is in flight: follow the
-                // memo's outcome rather than queue a second OS walk for
-                // the same tuple.
-                Some(local) if metadata.flow_lookup.scan_pending() => {
-                    lookup = Some(AppLookup::FollowFlow(local));
-                }
-                Some(local) => lookup = Some(AppLookup::Scan(local)),
-                None => {
-                    let _ = app.set(SmolStr::default());
-                }
+            lookup = app_lookup::local_socket(metadata);
+            if lookup.is_none() {
+                let _ = app.set(SmolStr::default());
             }
         }
         let tag = Self {
@@ -244,9 +184,8 @@ impl ConnCounters {
         metadata: &Metadata,
         udp: bool,
         route: impl FnOnce() -> Option<Route>,
-        policy: &Arc<ProcessLookupPolicy>,
     ) -> Arc<Self> {
-        let (ledger, lookup) = LedgerTag::new(metadata, udp, route, policy)
+        let (ledger, lookup) = LedgerTag::new(metadata, udp, route)
             .map_or((None, None), |(tag, lookup)| (Some(tag), lookup));
         let counters = Arc::new(Self {
             upload: AtomicI::new(0),
@@ -259,44 +198,8 @@ impl ConnCounters {
         });
         // A connection whose app is known is a request now.
         counters.settle_ledger();
-        match lookup {
-            Some(AppLookup::Scan(local)) => {
-                app_lookup::submit(metadata.network, local, &counters, policy);
-            }
-            Some(AppLookup::Confirm(local, info)) => {
-                app_lookup::submit_known(metadata.network, local, info, &counters, policy);
-            }
-            Some(AppLookup::FollowFlow(local)) => {
-                let flow_lookup = Arc::clone(&metadata.flow_lookup);
-                let counters = Arc::clone(&counters);
-                let policy = Arc::clone(policy);
-                let network = metadata.network;
-                // The routing scan in flight on this flow's memo names the
-                // app when it lands — queueing the worker here too would be
-                // a second OS walk for the same tuple (issue #974). A
-                // loopback source files directly; another inbound's read
-                // of "is this host's" still defers to the worker's
-                // interface list, exactly as a queued scan's does. No
-                // runtime to await on (a sync caller outside Tokio) files
-                // no app rather than pay that.
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        match flow_lookup.process_or_wait().await {
-                            Some(info) if local.ip().is_loopback() => {
-                                counters
-                                    .resolve_app(traffic_ledger::app_name(&info.name, &info.path));
-                            }
-                            Some(info) => {
-                                app_lookup::submit_known(network, local, info, &counters, &policy);
-                            }
-                            None => counters.resolve_app(SmolStr::default()),
-                        }
-                    });
-                } else {
-                    counters.resolve_app(SmolStr::default());
-                }
-            }
-            None => {}
+        if let Some(local) = lookup {
+            app_lookup::submit(metadata.network, local, &counters);
         }
         counters
     }
@@ -460,10 +363,7 @@ pub struct Statistics {
     pub connections: DashMap<Uuid, ConnectionInfo>,
     /// Headless flows still need cancellation on a cold config reload, but
     /// never need the metadata and serialization fields used by the API.
-    /// The leaf name rides along so a filtered close (e.g. dns-leaf flows
-    /// surviving a config swap, issue #974) can classify them exactly like
-    /// API-tracked `chains[0]` entries.
-    headless_connections: OnceLock<DashMap<usize, HeadlessConn>>,
+    headless_connections: OnceLock<DashMap<usize, Arc<ConnCounters>>>,
     /// Connections that recorded notes, kept after they close so a client
     /// can still read why a short-lived or failed flow went where it did.
     /// Newest last, at most [`RECENTLY_CLOSED_CAPACITY`]. Flows without
@@ -481,12 +381,6 @@ pub struct Statistics {
     /// [`Self::proxy_traffic`] entry to share them from: every one while
     /// headless, and `dialer-proxy` members yet to carry a hop.
     ledger_names: DashMap<Arc<str>, ()>,
-    /// The owning tunnel's live `find-process-mode` — the ledger's app
-    /// lookup honors `off` and reuses an `always` scan's outcome (issue
-    /// #974). Standalone `Statistics` keep their own `strict` cell.
-    /// `Mutex` only guards the Arc pointer for the one-time tunnel
-    /// install; the mode value itself lives in the cell behind it.
-    process_policy: Mutex<Arc<ProcessLookupPolicy>>,
 }
 
 /// How many closed connections with notes [`Statistics`] keeps.
@@ -546,20 +440,7 @@ impl Statistics {
             proxy_traffic: DashMap::new(),
             udp_flows: DashMap::new(),
             ledger_names: DashMap::new(),
-            process_policy: Mutex::new(Arc::new(ProcessLookupPolicy::default())),
         }
-    }
-
-    /// Share the tunnel's `find-process-mode` cell (called once at tunnel
-    /// build): the cell is the live policy — later `set` on it is seen by
-    /// every ledger decision and queued lookup scan alike.
-    pub fn set_process_lookup_policy(&self, policy: Arc<ProcessLookupPolicy>) {
-        *self.process_policy.lock() = policy;
-    }
-
-    /// The live `find-process-mode` cell this ledger consults.
-    fn process_policy(&self) -> Arc<ProcessLookupPolicy> {
-        Arc::clone(&self.process_policy.lock())
     }
 
     pub fn add_upload(&self, n: Int) {
@@ -649,14 +530,9 @@ impl Statistics {
         metadata: &Metadata,
     ) -> Arc<ConnCounters> {
         let proxy = self.proxy_counters(leaf);
-        let counters = ConnCounters::filed(
-            None,
-            proxy,
-            metadata,
-            true,
-            || Some(self.route(self.proxy_name(leaf), via())),
-            &self.process_policy(),
-        );
+        let counters = ConnCounters::filed(None, proxy, metadata, true, || {
+            Some(self.route(self.proxy_name(leaf), via()))
+        });
         if counters.ledger.is_some() {
             self.udp_flows
                 .insert(Arc::as_ptr(&counters).addr(), Arc::clone(&counters));
@@ -753,7 +629,6 @@ impl Statistics {
             &metadata,
             false,
             || Some(self.route(Arc::clone(chains.first()?), via())),
-            &self.process_policy(),
         );
         let info = ConnectionInfo {
             id: uuid,
@@ -788,42 +663,25 @@ impl Statistics {
         route: impl FnOnce() -> Option<Route>,
     ) -> Option<Arc<ConnCounters>> {
         let connections = self.headless_connections.get()?;
-        let route = route();
-        // The leaf rides into the entry so a filtered close can classify a
-        // headless flow exactly like an API-tracked `chains[0]`.
-        let leaf = route.as_ref().map(|r| Arc::clone(&r.policy));
-        let counters = ConnCounters::filed(
-            None,
-            None,
-            metadata,
-            false,
-            || route,
-            &self.process_policy(),
-        );
+        let counters = ConnCounters::filed(None, None, metadata, false, route);
         // The guard pins this allocation until after its Drop unregisters it.
         // Even after a reload drains the map, a stale guard keeps its address
         // from being reused by a new connection. The address is only a private
         // map key, never dereferenced, and has no cumulative ID limit on 32-bit.
-        connections.insert(
-            Arc::as_ptr(&counters).addr(),
-            HeadlessConn {
-                leaf,
-                counters: Arc::clone(&counters),
-            },
-        );
+        connections.insert(Arc::as_ptr(&counters).addr(), Arc::clone(&counters));
         Some(counters)
     }
 
     pub(crate) fn close_headless_connection(&self, counters: &Arc<ConnCounters>) {
         // Borrow the owning Arc so the key cannot outlive its allocation.
         let key = Arc::as_ptr(counters).addr();
-        if let Some((_, entry)) = self
+        if let Some((_, counters)) = self
             .headless_connections
             .get()
             .and_then(|connections| connections.remove(&key))
         {
-            entry.counters.close();
-            entry.counters.settle_ledger();
+            counters.close();
+            counters.settle_ledger();
         }
     }
 
@@ -933,27 +791,11 @@ impl Statistics {
     /// Request closure of all tracked TCP connections and remove their entries.
     /// Returns the number of closure requests, not completed socket teardowns.
     pub fn close_all_connections_counted(&self) -> usize {
-        self.close_connections_counted_where(|_| true)
-    }
-
-    /// [`Self::close_all_connections_counted`] with a leaf filter: `should_close`
-    /// receives the connection's committed leaf name (`chains[0]`; `None` for
-    /// entries that never resolved one) and returns whether it is closed.
-    /// Surviving entries keep tracking untouched — used so `type: dns` leaf
-    /// flows, in-process pipes that re-read the shared resolver cell per
-    /// query, outlive the route-table swap itself (issue #974 review).
-    pub fn close_connections_counted_where(
-        &self,
-        should_close: impl Fn(Option<&str>) -> bool,
-    ) -> usize {
         let mut closed = 0;
         // Signal and remove under the same shard lock. A separate iteration
         // followed by clear could erase newly inserted, unsignalled entries.
         let mut noted = Vec::new();
         self.connections.retain(|_, info| {
-            if !should_close(info.chains.first().map(std::convert::AsRef::as_ref)) {
-                return true;
-            }
             info.counters.close();
             info.counters.settle_ledger();
             closed += 1;
@@ -966,26 +808,15 @@ impl Statistics {
             self.remember_closed(info);
         }
         if let Some(connections) = self.headless_connections.get() {
-            connections.retain(|_, entry| {
-                if !should_close(entry.leaf.as_deref()) {
-                    return true;
-                }
-                entry.counters.close();
-                entry.counters.settle_ledger();
+            connections.retain(|_, counters| {
+                counters.close();
+                counters.settle_ledger();
                 closed += 1;
                 false
             });
         }
         closed
     }
-}
-
-/// A headless (no-API) tracked flow: cancellation counters plus the leaf
-/// name it committed to, so filtered closes see it exactly like a
-/// `ConnectionInfo`'s `chains[0]`.
-struct HeadlessConn {
-    leaf: Option<Arc<str>>,
-    counters: Arc<ConnCounters>,
 }
 
 impl Default for Statistics {
@@ -1012,7 +843,7 @@ impl traffic_ledger::Source for Statistics {
         }
         if let Some(connections) = self.headless_connections.get() {
             for entry in connections {
-                entry.value().counters.settle_ledger();
+                entry.value().settle_ledger();
             }
         }
         for entry in &self.udp_flows {
@@ -1056,7 +887,7 @@ fn chrono_now() -> SmolStr {
         }
     }
 
-    SmolStr::new_static(meow_common::EPOCH_RFC3339)
+    SmolStr::new_static("1970-01-01T00:00:00Z")
 }
 
 #[derive(Default)]
@@ -1089,10 +920,6 @@ mod ledger_tests {
     use super::*;
     use meow_common::traffic_ledger::{self, GroupBy, Options, Query};
 
-    /// The traffic ledger is process-global — tests that (un)install it
-    /// or read `enabled()` serialize here, like `global_ua`'s lane.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// The counters of a connection whose app is being looked up, and that
     /// no table holds: one that closed while the notes keep it.
     fn looked_up(host: &str) -> Arc<ConnCounters> {
@@ -1100,13 +927,8 @@ mod ledger_tests {
             host: host.into(),
             ..Metadata::default()
         };
-        let (mut tag, _) = LedgerTag::new(
-            &metadata,
-            false,
-            || Some(Route::from("DIRECT")),
-            &ProcessLookupPolicy::default(),
-        )
-        .unwrap();
+        let (mut tag, _) =
+            LedgerTag::new(&metadata, false, || Some(Route::from("DIRECT"))).unwrap();
         tag.app = OnceLock::new();
         Arc::new(ConnCounters {
             upload: AtomicI::new(0),
@@ -1187,168 +1009,8 @@ mod ledger_tests {
         }
     }
 
-    /// `find-process-mode` reaches the app lane through the shared policy
-    /// cell (issue #974): `off` never queues a socket scan but keeps
-    /// inbound-supplied attribution; `always` reuses the flow memo's
-    /// outcome — hit *and* miss — instead of walking the table twice;
-    /// `strict` keeps the opt-in lookup.
-    #[test]
-    fn process_policy_gates_the_app_lane() {
-        use meow_common::process_lookup::{ProcessLookupMode, PROCESS_LOOKUP_SUPPORTED};
-        use meow_common::{Network, ProcessInfo};
-
-        let _serial = SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = tempfile::tempdir().unwrap();
-        traffic_ledger::install(dir.path(), Options::default()).unwrap();
-
-        let flow = || Metadata {
-            src_ip: Some("127.0.0.1".parse().unwrap()),
-            src_port: 51234,
-            ..Metadata::default()
-        };
-        let route = || Some(Route::from("DIRECT"));
-
-        // Strict: a local source qualifies for the worker lane — the
-        // socket comes back for a queued scan.
-        let strict = ProcessLookupPolicy::default();
-        let (_, lookup) = LedgerTag::new(&flow(), false, route, &strict).unwrap();
-        assert_eq!(
-            matches!(lookup, Some(AppLookup::Scan(_))),
-            PROCESS_LOOKUP_SUPPORTED
-        );
-
-        // Off: no queued scan at all — the app files empty.
-        let off = ProcessLookupPolicy::new(ProcessLookupMode::Off);
-        let (tag, lookup) = LedgerTag::new(&flow(), false, route, &off).unwrap();
-        assert!(lookup.is_none(), "off must not queue a scan");
-        assert_eq!(tag.app.get().map(SmolStr::as_str), Some(""));
-
-        // Off keeps inbound-supplied attribution — filing it costs no
-        // scan, so it must not be dropped with the lookup.
-        let supplied = Metadata {
-            process: "supplied-app".into(),
-            process_path: "/usr/bin/supplied".into(),
-            ..flow()
-        };
-        let (tag, lookup) = LedgerTag::new(&supplied, false, route, &off).unwrap();
-        assert!(lookup.is_none(), "supplied attribution needs no scan");
-        assert_eq!(tag.app.get().map(SmolStr::as_str), Some("supplied-app"));
-
-        // Always + a memoized hit: the app is the recorded owner and no
-        // second scan is queued.
-        let always = ProcessLookupPolicy::new(ProcessLookupMode::Always);
-        let hit = flow();
-        hit.flow_lookup.record_process(Some(ProcessInfo {
-            name: "hit-app".into(),
-            path: String::new(),
-            uid: None,
-        }));
-        let (tag, lookup) = LedgerTag::new(&hit, false, route, &always).unwrap();
-        assert!(lookup.is_none(), "a memoized hit needs no second scan");
-        assert_eq!(tag.app.get().map(SmolStr::as_str), Some("hit-app"));
-
-        // A memoized hit from a LAN source files no app — the same
-        // locality gate the queued lane applies (a wildcard table row
-        // belongs to a local app only for a local source).
-        let lan = Metadata {
-            src_ip: Some("192.0.2.7".parse().unwrap()),
-            conn_type: meow_common::ConnType::Http,
-            ..hit.clone()
-        };
-        let (tag, lookup) = LedgerTag::new(&lan, false, route, &always).unwrap();
-        assert!(lookup.is_none());
-        assert_eq!(
-            tag.app.get().map(SmolStr::as_str),
-            Some(""),
-            "a LAN flow must not file a local app"
-        );
-
-        // A Tun/Redir/TProxy inbound cannot settle locality inline —
-        // it also carries other hosts' traffic — so the read defers to
-        // the worker's interface list, as a queued scan's would.
-        let lan_tun = Metadata {
-            src_ip: Some("192.0.2.7".parse().unwrap()),
-            conn_type: meow_common::ConnType::Tun,
-            ..hit
-        };
-        let (tag, lookup) = LedgerTag::new(&lan_tun, false, route, &always).unwrap();
-        if PROCESS_LOOKUP_SUPPORTED {
-            assert!(
-                matches!(lookup, Some(AppLookup::Confirm(..))),
-                "a Tun source's locality is decided on the worker"
-            );
-            assert!(tag.app.get().is_none(), "the app awaits the worker");
-        } else {
-            assert!(lookup.is_none());
-        }
-
-        // Always + a memoized miss: filed empty, still no second scan.
-        let miss = flow();
-        miss.flow_lookup.record_process(None);
-        let (tag, lookup) = LedgerTag::new(&miss, false, route, &always).unwrap();
-        assert!(lookup.is_none(), "a memoized miss needs no second scan");
-        assert_eq!(tag.app.get().map(SmolStr::as_str), Some(""));
-
-        // The cell is live: the same Arc reads a later `set`, which is how
-        // a PATCH reaches already-filed lookups' worker recheck.
-        let live = Arc::new(ProcessLookupPolicy::default());
-        live.set(ProcessLookupMode::Off);
-        let (_, lookup) = LedgerTag::new(&flow(), false, route, &live).unwrap();
-        assert!(lookup.is_none(), "a live set to off applies at once");
-
-        // A job the worker dequeues while `off` is rechecked there: no
-        // scan runs and the flow resolves with no app.
-        let counters = looked_up("www.off-queued.example");
-        app_lookup::submit(
-            Network::Tcp,
-            "127.0.0.1:51234".parse().unwrap(),
-            &counters,
-            &Arc::new(ProcessLookupPolicy::new(ProcessLookupMode::Off)),
-        );
-        // A memoized owner queued for the locality read files only when
-        // the worker's interface list calls the source this host's —
-        // TEST-NET-3 is no address of this host.
-        let lan_counters = looked_up("www.lan-confirm.example");
-        app_lookup::submit_known(
-            Network::Tcp,
-            "192.0.2.7:51234".parse().unwrap(),
-            ProcessInfo {
-                name: "hit-app".into(),
-                path: String::new(),
-                uid: None,
-            },
-            &lan_counters,
-            &live,
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        for (counters, want) in [(&counters, ""), (&lan_counters, "")] {
-            loop {
-                let tag_app = counters
-                    .ledger
-                    .as_ref()
-                    .and_then(|tag| tag.app.get().map(SmolStr::as_str));
-                if let Some(app) = tag_app {
-                    assert_eq!(app, want);
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the worker never resolved the flow's app"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-
-        traffic_ledger::uninstall();
-    }
-
     #[test]
     fn connections_and_udp_flows_reach_the_ledger() {
-        let _serial = SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         traffic_ledger::install(dir.path(), Options::default()).unwrap();
         let stats = Arc::new(Statistics::new());
