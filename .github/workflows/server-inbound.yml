@@ -7,7 +7,7 @@ name: Server inbound
 
 on:
   push:
-    branches: [server-inbound]
+    branches: [server-inbound, server-vless-ws-v031]
     paths: ["crates/**", "server/**", "tests/**", "scripts/**", "Cargo.toml", "Cargo.lock", ".github/workflows/server-inbound.yml"]
   pull_request:
     branches: [server-inbound]
