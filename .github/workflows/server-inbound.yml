@@ -234,44 +234,6 @@ jobs:
           echo "aarch64 single-process cap:     $CAP bytes, headroom $((CAP - dev)) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
 
 
-  # Manual-only: measure how much BoringSSL costs on armv7hf, static vs
-  # shared .so. This is a SIZE experiment for the C-plan decision, not a
-  # runnable dynamic binary — boring-sys hardcodes static link, so shipping
-  # a .so requires a separate patch. Runs in the same armv7 toolchain
-  # container as armv7-static (cmake + arm gcc + strip all present).
-  measure-boringssl-shared:
-    # Runs on every server-inbound push and on demand. Two full BoringSSL
-    # builds cost a few minutes; server-inbound pushes are infrequent, and
-    # `github.event.head_commit.modified` is unreliable on multi-commit
-    # pushes (left this job skipped on its first run), so no path-based if.
-    runs-on: ubuntu-latest
-    env:
-      TOOLCHAIN_IMAGE: ghcr.io/rust-cross/rust-musl-cross:armv7-musleabihf-amd64@sha256:c2603200841eac1a6681d7beef44816c9954b0f59952ae7ae96652788287e16f
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Fetch crates to get vendored BoringSSL source
-        run: |
-          cargo fetch --locked
-          BSSL_SRC=$(find "$HOME/.cargo/registry/src" -type d \
-            -path '*/boring-sys-5.2.0/deps/boringssl' | head -1)
-          echo "BSSL_SRC=$BSSL_SRC"
-          [ -n "$BSSL_SRC" ] || { echo "::error::boring-sys source not fetched"; exit 1; }
-          echo "BSSL_SRC=$BSSL_SRC" >> "$GITHUB_ENV"
-
-      - name: Build static + shared BoringSSL and report stripped sizes
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .temp
-          : > .temp/bssl-ab-summary.md
-          docker run --rm \
-            -e GITHUB_STEP_SUMMARY=/src/.temp/bssl-ab-summary.md \
-            -e BSSL_SRC="/src/vendor-boringssl" \
-            -v "$PWD:/src" -v "$BSSL_SRC:/src/vendor-boringssl:ro" -w /src \
-            "$TOOLCHAIN_IMAGE" bash scripts/measure-boringssl-shared.sh
-          cat .temp/bssl-ab-summary.md >> "$GITHUB_STEP_SUMMARY"
-
   # armv7hf STATIC artifact (32-bit ARM hard-float, musl). Not the glibc
   # gnueabihf target (dynamically linked, needs GLIBC_2.28). Uses upstream's
   # container toolchain because boring-sys hits a time64-vs-libc clash on

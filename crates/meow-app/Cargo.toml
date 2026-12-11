@@ -177,6 +177,8 @@ meow-config = { workspace = true, default-features = false }
 # never become a root workspace member.
 meow-server = { path = "../../server", optional = true }
 uuid = { workspace = true }
+async-trait = { workspace = true }
+smol_str = { workspace = true }
 meow-rules = { workspace = true }
 meow-tunnel = { workspace = true }
 meow-listener = { workspace = true, default-features = false }

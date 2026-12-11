@@ -7626,6 +7626,7 @@ pub fn load_tls_identity_pair(
 /// Read a required string out of a `reality-config`-style captured map.
 /// `null` counts as missing — YAML writes it for a keyless `dest:` line,
 /// and a null is never the string the operator means.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn reality_required_string<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -7642,6 +7643,7 @@ fn reality_required_string<'a>(
 }
 
 /// Read a required non-empty list of strings out of a captured map.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn reality_required_string_list<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -7760,6 +7762,7 @@ pub fn validate_vless_security_identity(security: &VlessSecurity) -> Result<(), 
 /// Validate one `limit-fallback-{upload,download}` sub-map: optional
 /// keys `after-bytes`/`bytes-per-sec`/`burst-bytes-per-sec`, non-negative
 /// integers; unknown keys hard-error.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn parse_limit_fallback(
     value: Option<&serde_json::Value>,
     ctx: &str,
@@ -7803,6 +7806,7 @@ fn parse_limit_fallback(
 /// Absent and `{}` both mean the complete default; every explicit key is
 /// validated via [`meow_common::VlessRealityMimicSpec`]'s serde/range contract
 /// even when `mode: off` selects the v1 path.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn parse_vless_reality_mimic(
     obj: &serde_json::Map<String, serde_json::Value>,
     ctx: &str,
@@ -7847,6 +7851,7 @@ fn parse_vless_reality_mimic(
 /// false), everything else a hard error — unknown,
 /// Xray-only (`xver`, client-version pins, `show`, `masterKeyLog`), the
 /// outbound spelling, or the unsupported nested `proxy`.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn build_vless_reality_config(
     raw_l: &raw::RawListener,
     value: &serde_json::Value,
@@ -8088,6 +8093,7 @@ fn build_vless_reality_config(
 /// - `udp` defaults `true`; `false` rejects Mux/XUDP at the VLESS header.
 /// - `alpn` is a standard-TLS-only list of printable-ASCII strings
 ///   (1–255 B each, unique, at most 16); non-empty under REALITY errors.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn build_vless_listener_spec(
     raw_l: &raw::RawListener,
     default_bind: &str,
