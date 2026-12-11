@@ -1378,10 +1378,7 @@ pub struct RawListener {
     // `Vec<(String, String)>`) would swallow every `users:` key and a
     // vless uuid list would fail to parse (upstream 0.30.0 collision).
     #[cfg(feature = "server-inbound")]
-    #[serde(
-        rename = "users",
-        skip_serializing_if = "skip_inbound_users_wire_serialization"
-    )]
+    #[serde(rename = "users", skip_serializing_if = "skip_inbound_users_wire_serialization")]
     pub inbound_users: Option<InboundUsersWire>,
     // `allow-insecure` is NOT re-declared here: upstream's anytls field is
     // the same `Option<bool>` shape and already claims the key, so the
@@ -1393,14 +1390,6 @@ pub struct RawListener {
     /// map's last-wins. `None`/empty/`{}` all mean "authenticate
     /// nothing" per the spec (warn once, still serve). Serialized back
     /// as a mapping so persisted configs round-trip.
-    ///
-    /// FORK DELTA: cfg'd out when `server-inbound` is on — the fork's
-    /// `inbound_users` field (declared above) claims the shared `users:`
-    /// key with an untagged shape that accepts this map too, so keeping
-    /// both fields would collide (E0124) and leave this one unreachable
-    /// (clippy -D warnings). The anytls builder reads the map through
-    /// [`RawListener::anytls_users`], which works in both feature states.
-    #[cfg(not(feature = "server-inbound"))]
     #[serde(
         default,
         deserialize_with = "deser_user_map",
@@ -1542,15 +1531,13 @@ pub enum InboundUsersWire {
     Map(Vec<(String, String)>),
 }
 
-/// Skip the fork's wire field when it is empty — with `server-inbound`
-/// on, the anytls map shape must serialize through it (upstream's own
-/// `users` field is cfg'd out in that build, see below), and the
-/// stream shape carries vless/vmess; both emit the key exactly once.
-/// With the feature off the fork field does not exist at all and the
-/// upstream field serializes as before.
+/// Skip the fork's wire field on serialization when it holds the anytls
+/// map shape — upstream's own `users` field (with its `ser_user_map`
+/// encoder) emits that one, so a persisted anytls entry must not carry
+/// the key twice. Stream-shaped (vless/vmess) entries serialize as-is.
 #[cfg(feature = "server-inbound")]
 fn skip_inbound_users_wire_serialization(wire: &Option<InboundUsersWire>) -> bool {
-    wire.is_none()
+    matches!(wire, Some(InboundUsersWire::Map(_)))
 }
 
 impl RawListener {

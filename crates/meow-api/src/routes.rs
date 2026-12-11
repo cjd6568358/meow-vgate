@@ -3690,8 +3690,7 @@ async fn do_activate_subscription(
         (raw, counts)
     };
     let change = subscription_event(logbook::kind::CONFIG_CHANGE, "Activated", &snapshot, name);
-    let mutation = CONFIG_MUTATION.lock().await;
-    let _committed = commit_raw_candidate(state, snapshot.clone(), change, mutation)
+    commit_raw_candidate(state, snapshot.clone(), change)
         .await
         .inspect_err(|(_, message)| subscription_failed(name, message))?;
     let persisted = persist_candidate(state, &snapshot, name).await?;
@@ -3731,7 +3730,7 @@ async fn set_subscription_enabled(
         return Ok(Json(do_activate_subscription(&state, &name).await?));
     }
 
-    let mutation = CONFIG_MUTATION.lock().await;
+    let _mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
         if raw
@@ -3752,7 +3751,7 @@ async fn set_subscription_enabled(
         raw
     };
     let change = subscription_event(logbook::kind::CONFIG_CHANGE, "Disabled", &snapshot, &name);
-    let _committed = commit_raw_candidate(&state, snapshot.clone(), change, mutation).await?;
+    commit_raw_candidate(&state, snapshot.clone(), change).await?;
     let persisted = persist_candidate(&state, &snapshot, &name).await?;
     Ok(Json(serde_json::json!({
         "message": "subscription disabled",
