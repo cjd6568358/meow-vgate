@@ -48,14 +48,6 @@ impl RouteSink {
     {
         meow_tunnel::route_inbound_tcp(self.tunnel.inner(), stream, metadata, &[]).await;
     }
-
-    pub fn inbound_name(&self) -> &SmolStr {
-        &self.in_name
-    }
-
-    pub fn inbound_port(&self) -> u16 {
-        self.in_port
-    }
 }
 
 fn build_metadata(
