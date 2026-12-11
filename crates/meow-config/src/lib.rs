@@ -659,6 +659,27 @@ pub enum ListenerSpec {
     /// `listener-vless` build feature — the same pattern as
     /// `type: anytls` vs. `listener-anytls`.
     Vless(VlessListenerConfig),
+    /// FORK DELTA (meow-vgate): plaintext VLESS over WebSocket server
+    /// inbound for the F4610U drop-in (port 19001). Separate from upstream's
+    /// TLS/REALITY `Vless` variant so the two can coexist.
+    #[cfg(feature = "server-inbound")]
+    VlessWs(VlessWsListenerConfig),
+}
+
+/// FORK DELTA (meow-vgate): one authenticated user of a VLESS/WS listener.
+#[cfg(feature = "server-inbound")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundUserConfig {
+    pub uuid: String,
+}
+
+/// FORK DELTA (meow-vgate): parsed `type: vless` listener with `ws-path`,
+/// served by `meow-server` and routed through the shared tunnel.
+#[cfg(feature = "server-inbound")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlessWsListenerConfig {
+    pub users: Vec<InboundUserConfig>,
+    pub ws_path: Option<String>,
 }
 
 /// Per-listener config for the `anytls` inbound (`ListenerSpec::Anytls`).
@@ -1220,6 +1241,8 @@ impl ListenerSpec {
             Self::Tun(_) => "tun",
             Self::Anytls(_) => "anytls",
             Self::Vless(_) => "vless",
+            #[cfg(feature = "server-inbound")]
+            Self::VlessWs(_) => "vless",
         }
     }
 }
@@ -6715,6 +6738,9 @@ fn parse_listener_spec(
             raw_l,
             default_bind,
         )?)),
+        #[cfg(feature = "server-inbound")]
+        "vless" => Ok(ListenerSpec::VlessWs(build_vless_ws_listener_spec(raw_l)?)),
+        #[cfg(not(feature = "server-inbound"))]
         "vless" => Ok(ListenerSpec::Vless(build_vless_listener_spec(
             raw_l,
             default_bind,
@@ -6723,6 +6749,56 @@ fn parse_listener_spec(
             "unknown listener type '{other}'; expected mixed, http, socks, socks5, tproxy, redir, shadowsocks, wireguard, anytls, vless, or tun"
         ),
     }
+}
+
+/// FORK DELTA: build the plaintext VLESS/WS listener spec. Users are the
+/// `users:` list shared with upstream's native VLESS listener; `ws_path`
+/// selects the WebSocket upgrade path (default `/ws` applied by the server).
+#[cfg(feature = "server-inbound")]
+fn build_vless_ws_listener_spec(
+    raw_l: &raw::RawListener,
+) -> Result<VlessWsListenerConfig, anyhow::Error> {
+    use raw::RawListenerUsers;
+    let entries = match raw_l.users.as_ref() {
+        Some(RawListenerUsers::List(entries)) if !entries.is_empty() => entries,
+        Some(RawListenerUsers::List(_)) => anyhow::bail!(
+            "listeners[{}].users: must not be empty for VLESS/WS",
+            raw_l.name
+        ),
+        Some(RawListenerUsers::Mapping(_)) => anyhow::bail!(
+            "listeners[{}].users: VLESS/WS expects a list of user entries, not a mapping",
+            raw_l.name
+        ),
+        None => anyhow::bail!("listeners[{}].users: required for VLESS/WS", raw_l.name),
+    };
+    let users = entries
+        .iter()
+        .map(|entry| {
+            let object = entry.as_object().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "listeners[{}].users[]: each user must be a mapping",
+                    raw_l.name
+                )
+            })?;
+            let uuid = object
+                .get("uuid")
+                .and_then(|value| value.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "listeners[{}].users[].uuid: required non-empty string",
+                        raw_l.name
+                    )
+                })?;
+            Ok(InboundUserConfig {
+                uuid: uuid.to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>, anyhow::Error>>()?;
+    Ok(VlessWsListenerConfig {
+        users,
+        ws_path: raw_l.ws_path.clone(),
+    })
 }
 
 /// Build a validated `SsListenerConfig` from a raw `listeners:` entry.

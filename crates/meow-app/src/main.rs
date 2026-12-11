@@ -48,6 +48,8 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 
 mod ntp;
+#[cfg(feature = "server-inbound")]
+mod server_inbound;
 #[cfg(target_os = "windows")]
 mod windows_service;
 
@@ -869,6 +871,8 @@ fn listener_feature_gate(spec: &meow_config::ListenerSpec) -> Option<&'static st
         S::Tun(_) => (!cfg!(feature = "listener-tun")).then_some("listener-tun"),
         S::Anytls(_) => (!cfg!(feature = "listener-anytls")).then_some("listener-anytls"),
         S::Vless(_) => (!cfg!(feature = "listener-vless")).then_some("listener-vless"),
+        #[cfg(feature = "server-inbound")]
+        S::VlessWs(_) => None,
     }
 }
 
@@ -1827,6 +1831,35 @@ async fn run(
                         nl.name
                     ));
                 }
+            }
+            #[cfg(feature = "server-inbound")]
+            ListenerSpec::VlessWs(config) => {
+                let socket = match tokio::net::TcpListener::bind(addr).await {
+                    Ok(socket) => socket,
+                    Err(e) => {
+                        listener_failed(&nl.name, &format!("bind {addr} failed: {e}"));
+                        continue;
+                    }
+                };
+                let bound = socket.local_addr().unwrap_or(addr);
+                nl.port = bound.port();
+                let users = match server_inbound::parse_users(&config.users) {
+                    Ok(users) => users,
+                    Err(e) => {
+                        listener_failed(&nl.name, &format!("{e:#}"));
+                        continue;
+                    }
+                };
+                let tunnel = tunnel.clone();
+                let config = config.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        server_inbound::serve_vless(socket, &config, users, tunnel).await
+                    {
+                        error!("VLESS/WS listener error: {e}");
+                    }
+                });
+                info!("VLESS/WS listener '{}' started on {}", nl.name, bound);
             }
             // Spawned above the bind (a TUN owns no socket) — this arm
             // is unreachable, kept only for exhaustiveness.

@@ -126,6 +126,10 @@ api-tls = ["meow-api/api-tls"]
 # Not in `minimal`: it would take half the room left under that bundle's
 # 8 MiB aarch64 cap (ADR-0007).
 listener-shadowsocks = ["meow-listener/listener-shadowsocks"]
+# FORK DELTA (meow-vgate): single-process plaintext VLESS/WS server inbound
+# for the F4610U drop-in (19001). Off by default so client builds and their
+# size caps are unchanged.
+server-inbound = ["meow-config/server-inbound", "dep:meow-server"]
 # WireGuard *inbound* (`listeners: - type: wireguard`): meow is the WG
 # responder over one UDP socket with a static peer table — semantically
 # a TUN inbound carried over WireGuard. Pulls the whole WG feature set
@@ -169,6 +173,10 @@ ignored = ["meow-proxy"]
 [dependencies]
 meow-common = { workspace = true }
 meow-config = { workspace = true, default-features = false }
+# FORK DELTA: optional path dep; `server/` is a separate workspace and must
+# never become a root workspace member.
+meow-server = { path = "../../server", optional = true }
+uuid = { workspace = true }
 meow-rules = { workspace = true }
 meow-tunnel = { workspace = true }
 meow-listener = { workspace = true, default-features = false }

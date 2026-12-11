@@ -1489,6 +1489,11 @@ pub struct RawListener {
     /// raw so shape/unknown-key errors carry the listener name; mutually
     /// exclusive with the flat certificate pair in the typed builder.
     pub reality_config: Option<FiniteYamlValue>,
+    /// FORK DELTA (meow-vgate): WebSocket upgrade path for the plaintext
+    /// VLESS/WS server inbound on 19001. Ignored by upstream's TLS/REALITY
+    /// VLESS listener; only read when `server-inbound` is enabled.
+    #[cfg(feature = "server-inbound")]
+    pub ws_path: Option<String>,
 
     // ── upstream sub-options not yet supported by meow-rs ──
     // Captured as opaque `Value`s so their mere presence can be warned about

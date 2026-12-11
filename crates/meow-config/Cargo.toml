@@ -78,6 +78,10 @@ dns-encrypted = ["meow-dns/encrypted"]
 # forwarded to meow-dns. Off by default: quiche adds build time and binary
 # size against the ADR-0007 caps, and only the `full` bundle ships it.
 dns-quic = ["dns-encrypted", "meow-dns/quic-dns"]
+# FORK DELTA (meow-vgate): parse `type: vless` server listeners with
+# `ws-path` for the F4610U drop-in. Off by default; upstream's TLS/REALITY
+# VLESS listener is unaffected.
+server-inbound = []
 
 [dependencies]
 meow-common = { workspace = true }

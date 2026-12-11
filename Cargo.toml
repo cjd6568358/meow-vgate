@@ -19,6 +19,9 @@ members = [
     "crates/meow-bench",
     "crates/meow-cli",
 ]
+# FORK DELTA: `server/` is a separate workspace; it must not become a root
+# member (client size caps and `cargo build --workspace` stay unchanged).
+exclude = ["server"]
 
 [profile.release]
 lto = true
