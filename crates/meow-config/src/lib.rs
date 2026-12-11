@@ -9721,6 +9721,18 @@ fn build_named_listeners(
         // `type: redir` lowers to a `TProxy` spec, which erases its origin —
         // the listen-default and warn-dedupe branches below still need it.
         let is_redir = raw_l.listener_type.eq_ignore_ascii_case("redir");
+        // FORK DELTA: this build deliberately ships only VLESS/WS. The
+        // deployment config still carries the unused VMess/mKCP entry;
+        // warn and skip it instead of failing the whole config, so the
+        // device can keep the exact same config.yaml.
+        #[cfg(feature = "server-inbound")]
+        if raw_l.listener_type.eq_ignore_ascii_case("vmess") {
+            warn!(
+                "listeners[{}]: type: vmess is not implemented in this build; ignored (19002 is unused)",
+                raw_l.name
+            );
+            continue;
+        }
         // `lan-*-ips` nested under a listener would land in `extra` as a
         // silently-dead access guard — hard error before `warn_extra`
         // can mislabel them unrecognized.
