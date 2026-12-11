@@ -170,7 +170,10 @@ if [ "$locked_patched" -eq 0 ]; then
     exit 1
 fi
 
-cargo build --release --locked --target "$TARGET" --bin meow
+# Fork callers (server-vless-ws-v031) pass `--features server-inbound` via
+# MEOW_EXTRA_CARGO_ARGS; upstream releases leave it empty.
+# shellcheck disable=SC2086
+cargo build --release --locked --target "$TARGET" --bin meow $MEOW_EXTRA_CARGO_ARGS
 
 # Hard guard against a regression that would ship a binary needing GLIBC_2.28:
 # that is the exact failure this target exists to avoid. Fails the build if
