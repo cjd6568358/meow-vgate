@@ -5961,22 +5961,14 @@ fn parse_listener_spec(
 /// FORK DELTA: resolve and validate the `users:` list of a server inbound.
 /// An empty or missing user table is a Class A config error — the listener
 /// must never start with no authenticated identity.
-///
-/// Reads the fork's shared wire field (`raw::InboundUsersWire`): the
-/// `users:` key is claimed by `inbound_users` (declared before upstream's
-/// anytls field), so the stream half carries the vless/vmess uuid list.
 #[cfg(feature = "server-inbound")]
 fn build_inbound_users(
     raw_l: &raw::RawListener,
     listener_type: &str,
 ) -> Result<Vec<InboundUserConfig>, anyhow::Error> {
     let users = raw_l
-        .inbound_users
+        .users
         .as_ref()
-        .and_then(|w| match w {
-            raw::InboundUsersWire::Stream(users) => Some(users),
-            raw::InboundUsersWire::Map(_) => None,
-        })
         .filter(|users| !users.is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -6562,7 +6554,7 @@ fn build_anytls_listener_spec(
         std::collections::HashMap::new();
     let mut name_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut users: Vec<AnytlsUser> = Vec::new();
-    for (user, password) in raw_l.anytls_users().unwrap_or(&[]) {
+    for (user, password) in raw_l.users.as_deref().unwrap_or(&[]) {
         if user.is_empty() {
             anyhow::bail!(
                 "listeners[{}].users: empty username is not allowed",
@@ -7792,7 +7784,7 @@ fn build_named_listeners(
                 // No inbound socket exists to mark — the ingress
                 // `routing-mark` contract does not reach a TUN device.
                 ("routing-mark", raw_l.routing_mark.is_some()),
-                ("users", raw_l.anytls_users().is_some()),
+                ("users", raw_l.users.is_some()),
                 ("certificate", raw_l.certificate.is_some()),
                 ("client-auth-type", raw_l.client_auth_type.is_some()),
                 ("client-auth-cert", raw_l.client_auth_cert.is_some()),
@@ -7935,7 +7927,7 @@ fn build_named_listeners(
         // shape as the wireguard check above (`enable` is also consumed
         // by `type: tun`... its arm errors before reaching here).
         for (key, set) in [
-            ("users", raw_l.anytls_users().is_some()),
+            ("users", raw_l.users.is_some()),
             ("certificate", raw_l.certificate.is_some()),
             ("client-auth-type", raw_l.client_auth_type.is_some()),
             ("client-auth-cert", raw_l.client_auth_cert.is_some()),
