@@ -22,11 +22,7 @@ use smol_str::SmolStr;
 /// Allowlisted `?out=` values on the VLESS/WS upgrade URL. Unknown values are
 /// ignored (the connection follows normal rules) rather than trusted: a
 /// client must never be able to name arbitrary inbounds or force REJECT.
-const OUT_ALIASES: [(&str, &str); 3] = [
-    ("direct", "DIRECT"),
-    ("pokemon", "宝可梦"),
-    ("ikuuu", "ikuuu自动选择"),
-];
+const OUT_ALIASES: [(&str, &str); 2] = [("direct", "DIRECT"), ("pokemon", "宝可梦")];
 
 /// Session handler that feeds an authenticated VLESS stream into the shared
 /// client tunnel (rules, DNS, outbound adapters, and connection stats).

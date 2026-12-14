@@ -183,11 +183,11 @@ pub fn apply_subscription(
 /// `subscriptions` entry itself is retained for the caller to remove.
 /// Apply a non-active subscription as nodes only: its proxies become regular
 /// tracked contributions, its rules/groups are discarded, and the proxies are
-/// made selectable through a dedicated `<name>自动选择` url-test group plus
-/// the shared auto-select groups named in `target_groups`.
+/// appended only to the shared groups named in `target_groups`.
 ///
-/// This keeps two subscriptions' nodes routable at once without letting the
-/// inactive one pollute the merged rule chain (the v2ex/DIRECT incident).
+/// No per-subscription group is created: the inactive subscription must not
+/// pollute the merged rule chain (the v2ex/DIRECT incident), and the user
+/// wants its nodes selectable only through `自动选择` / `选择节点`.
 pub fn apply_node_only_subscription(
     raw: &mut RawConfig,
     name: &str,
@@ -204,17 +204,7 @@ pub fn apply_node_only_subscription(
     nodes_only.rules.clear();
 
     let counts = apply_subscription(raw, name, nodes_only)?;
-    let dedicated = format!("{name}自动选择");
     let groups = raw.proxy_groups.get_or_insert_with(Vec::new);
-    groups.retain(|g| g.name != dedicated);
-    groups.push(RawProxyGroup {
-        name: dedicated.clone(),
-        group_type: "url-test".to_string(),
-        proxies: Some(names.clone()),
-        url: Some("https://www.gstatic.com/generate_204".to_string()),
-        interval: Some(3600),
-        ..Default::default()
-    });
     for target in target_groups {
         if let Some(group) = groups.iter_mut().find(|g| &g.name == target) {
             let proxies = group.proxies.get_or_insert_with(Vec::new);
@@ -223,14 +213,19 @@ pub fn apply_node_only_subscription(
                     proxies.push(node.clone());
                 }
             }
+        } else if *target == "选择节点" || *target == "🔰 选择节点" {
+            // The historical selector was removed with the old subscription
+            // contribution; recreate it as a plain selector so the nodes are
+            // still manually selectable from the dashboard.
+            let mut proxies = names.clone();
+            proxies.push("DIRECT".to_string());
+            groups.push(RawProxyGroup {
+                name: target.to_string(),
+                group_type: "select".to_string(),
+                proxies: Some(proxies),
+                ..Default::default()
+            });
         }
-    }
-    if let Some(sub) = raw
-        .subscriptions
-        .as_mut()
-        .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-    {
-        sub.applied_groups.push(dedicated);
     }
     Some(counts)
 }

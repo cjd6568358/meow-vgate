@@ -407,7 +407,7 @@ async fn do_activate_subscription(
                 &mut raw,
                 &other_name,
                 nodes,
-                &["自动选择", "宝可梦", "🔰 选择节点"],
+                &["自动选择", "🔰 选择节点"],
             ) {
                 info!(
                     "node-only subscription '{other_name}': {} proxies added to auto-select groups",
