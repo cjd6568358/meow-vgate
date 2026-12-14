@@ -228,11 +228,11 @@ pub(super) async fn refresh_subscription(
         // The subscription may have been deleted while the fetch ran —
         // re-verify inside the lane so a removed subscription's payload
         // cannot resurrect (issue #543).
-        let sub_url = raw
+        let (sub_url, enabled) = raw
             .subscriptions
             .as_ref()
             .and_then(|subs| subs.iter().find(|s| s.name == name))
-            .map(|s| s.url.clone())
+            .map(|s| (s.url.clone(), s.enabled))
             .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
         // A same-name re-add (or `PUT /configs` rewrite) with a different
         // URL must not inherit the payload fetched from the old one
@@ -243,6 +243,24 @@ pub(super) async fn refresh_subscription(
                 "subscription changed while refresh was in flight".into(),
             ));
         }
+        // Stamp only after the fetched payload has been applied below; a
+        // failed fetch/apply must leave the previous nodes and timestamp.
+
+        // Active subscriptions keep their full contribution; inactive ones
+        // refresh nodes only and re-merge into the shared auto-select groups.
+        // Local content and sibling contributions survive either path.
+        let counts = if enabled {
+            meow_config::subscription::apply_subscription(&mut raw, &name, fetched)
+        } else {
+            meow_config::subscription::refresh_node_only_subscription(
+                &mut raw,
+                &name,
+                fetched,
+                meow_config::subscription::NODE_ONLY_TARGET_GROUPS,
+            )
+        }
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
+
         if let Some(sub) = raw
             .subscriptions
             .as_mut()
@@ -250,13 +268,6 @@ pub(super) async fn refresh_subscription(
         {
             sub.last_updated = Some(now);
         }
-
-        // Contribution merge (issue #640): local content and sibling
-        // subscriptions' entries survive; only this subscription's tracked
-        // contribution is replaced.
-        let counts = meow_config::subscription::apply_subscription(&mut raw, &name, fetched)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
-
         (raw, counts)
     };
     let update = subscription_update(&state.raw_config.read(), &snapshot, &name);
@@ -407,7 +418,7 @@ async fn do_activate_subscription(
                 &mut raw,
                 &other_name,
                 nodes,
-                &["自动选择", "🔰 选择节点"],
+                meow_config::subscription::NODE_ONLY_TARGET_GROUPS,
             ) {
                 info!(
                     "node-only subscription '{other_name}': {} proxies added to auto-select groups",

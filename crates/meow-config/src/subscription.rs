@@ -181,6 +181,10 @@ pub fn apply_subscription(
 /// Only entries the subscription actually applied are dropped; local
 /// proxies, groups, and rules it never declared stay (issue #640). The
 /// `subscriptions` entry itself is retained for the caller to remove.
+/// Shared groups that receive proxies from a node-only (inactive)
+/// subscription. A missing group is skipped, never created.
+pub const NODE_ONLY_TARGET_GROUPS: &[&str] = &["自动选择", "🔰 选择节点"];
+
 /// Apply a non-active subscription as nodes only: its proxies become regular
 /// tracked contributions, its rules/groups are discarded, and the proxies are
 /// appended only to the shared groups named in `target_groups`.
@@ -218,6 +222,24 @@ pub fn apply_node_only_subscription(
         // proxy groups. Only groups already declared in the config receive
         // the inactive subscription's nodes.
     }
+    Some(counts)
+}
+
+/// Refresh a node-only subscription: drop its previous contribution first so
+/// stale proxies are also removed from the shared auto-select groups, then
+/// apply the freshly fetched nodes only.
+pub fn refresh_node_only_subscription(
+    raw: &mut RawConfig,
+    name: &str,
+    fetched: SubscriptionData,
+    target_groups: &[&str],
+) -> Option<SubscriptionCounts> {
+    // Build the replacement on a clone: a failed parse/apply must never
+    // remove the previously applied nodes from the live config.
+    let mut candidate = raw.clone();
+    remove_subscription_contribution(&mut candidate, name);
+    let counts = apply_node_only_subscription(&mut candidate, name, fetched, target_groups)?;
+    *raw = candidate;
     Some(counts)
 }
 
