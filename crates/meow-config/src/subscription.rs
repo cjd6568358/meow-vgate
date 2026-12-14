@@ -181,6 +181,60 @@ pub fn apply_subscription(
 /// Only entries the subscription actually applied are dropped; local
 /// proxies, groups, and rules it never declared stay (issue #640). The
 /// `subscriptions` entry itself is retained for the caller to remove.
+/// Apply a non-active subscription as nodes only: its proxies become regular
+/// tracked contributions, its rules/groups are discarded, and the proxies are
+/// made selectable through a dedicated `<name>自动选择` url-test group plus
+/// the shared auto-select groups named in `target_groups`.
+///
+/// This keeps two subscriptions' nodes routable at once without letting the
+/// inactive one pollute the merged rule chain (the v2ex/DIRECT incident).
+pub fn apply_node_only_subscription(
+    raw: &mut RawConfig,
+    name: &str,
+    fetched: SubscriptionData,
+    target_groups: &[&str],
+) -> Option<SubscriptionCounts> {
+    let names: Vec<String> = fetched
+        .proxies
+        .iter()
+        .filter_map(|p| proxy_entry_name(p).map(str::to_string))
+        .collect();
+    let mut nodes_only = fetched;
+    nodes_only.proxy_groups.clear();
+    nodes_only.rules.clear();
+
+    let counts = apply_subscription(raw, name, nodes_only)?;
+    let dedicated = format!("{name}自动选择");
+    let groups = raw.proxy_groups.get_or_insert_with(Vec::new);
+    groups.retain(|g| g.name != dedicated);
+    groups.push(RawProxyGroup {
+        name: dedicated.clone(),
+        group_type: "url-test".to_string(),
+        proxies: Some(names.clone()),
+        url: Some("https://www.gstatic.com/generate_204".to_string()),
+        interval: Some(3600),
+        ..Default::default()
+    });
+    for target in target_groups {
+        if let Some(group) = groups.iter_mut().find(|g| &g.name == target) {
+            let proxies = group.proxies.get_or_insert_with(Vec::new);
+            for node in &names {
+                if !proxies.contains(node) {
+                    proxies.push(node.clone());
+                }
+            }
+        }
+    }
+    if let Some(sub) = raw
+        .subscriptions
+        .as_mut()
+        .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+    {
+        sub.applied_groups.push(dedicated);
+    }
+    Some(counts)
+}
+
 pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
     let Some(sub) = raw
         .subscriptions
@@ -198,6 +252,14 @@ pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
     }
     if let Some(groups) = raw.proxy_groups.as_mut() {
         groups.retain(|g| !prev_groups.contains(&g.name));
+        // A node-only (inactive) subscription also injects its proxies into
+        // shared auto-select groups. Drop those members too, otherwise a
+        // later disable/delete leaves dead names inside live groups.
+        for group in groups.iter_mut() {
+            if let Some(proxies) = group.proxies.as_mut() {
+                proxies.retain(|name| !prev_proxies.contains(name));
+            }
+        }
     }
     if let Some(rules) = raw.rules.as_mut() {
         subtract_rules(rules, &prev_rules);

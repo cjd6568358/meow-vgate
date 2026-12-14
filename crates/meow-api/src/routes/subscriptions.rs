@@ -314,6 +314,51 @@ async fn do_activate_subscription(
         .await
         .map_err(|e| failed(format!("{e} (strict mode)")))?;
 
+    // Non-active subscriptions keep only their nodes. Fetch them outside the
+    // mutation lane just like the active payload; rules/groups are dropped in
+    // `apply_node_only_subscription` so they cannot pollute the rule chain.
+    let passive_specs: Vec<(String, String, Option<String>)> = {
+        let raw = state.raw_config.read();
+        raw.subscriptions
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|s| s.name != name)
+            .map(|s| (s.name.clone(), s.url.clone(), s.proxy.clone()))
+            .collect()
+    };
+    let mut passive_payloads = Vec::new();
+    for (other_name, other_url, other_proxy) in passive_specs {
+        let other_proxy = match meow_config::internal_http::resolve_download_proxy(
+            &state.provider_dialer_registry,
+            other_proxy.as_deref(),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("skip node-only subscription '{other_name}': {error}");
+                continue;
+            }
+        };
+        match meow_config::subscription::fetch_subscription(
+            &other_url,
+            strict,
+            other_proxy.as_ref(),
+        )
+        .await
+        {
+            Ok(mut nodes) => {
+                if let Err(error) =
+                    meow_config::ech_dns::preresolve_ech(&mut nodes.proxies, strict).await
+                {
+                    warn!("skip node-only subscription '{other_name}': {error}");
+                    continue;
+                }
+                passive_payloads.push((other_name, nodes));
+            }
+            Err(error) => warn!("skip node-only subscription '{other_name}': {error}"),
+        }
+    }
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -357,6 +402,19 @@ async fn do_activate_subscription(
         }
         let counts = meow_config::subscription::apply_subscription(&mut raw, name, fetched)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
+        for (other_name, nodes) in passive_payloads {
+            if let Some(node_counts) = meow_config::subscription::apply_node_only_subscription(
+                &mut raw,
+                &other_name,
+                nodes,
+                &["自动选择", "宝可梦", "🔰 选择节点"],
+            ) {
+                info!(
+                    "node-only subscription '{other_name}': {} proxies added to auto-select groups",
+                    node_counts.proxies
+                );
+            }
+        }
         (raw, counts)
     };
     let change = subscription_event(logbook::kind::CONFIG_CHANGE, "Activated", &snapshot, name);

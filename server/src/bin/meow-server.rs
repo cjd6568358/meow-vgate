@@ -12,6 +12,7 @@ use meow_server::config::{InboundConfig, DEFAULT_WS_PATH};
 use meow_server::error::Result;
 use meow_server::listener::{serve_vless_ws, DiscardHandler, SessionHandler};
 use meow_server::stream::DynStream;
+use meow_server::transport::WsHints;
 use meow_server::vless::{Destination, VlessRequest, COMMAND_TCP};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
@@ -48,7 +49,12 @@ struct RelayHandler;
 
 #[async_trait]
 impl SessionHandler for RelayHandler {
-    async fn handle(&self, request: VlessRequest, mut stream: DynStream) -> Result<()> {
+    async fn handle(
+        &self,
+        request: VlessRequest,
+        mut stream: DynStream,
+        _hints: &WsHints,
+    ) -> Result<()> {
         if request.command != COMMAND_TCP {
             return Err(meow_server::error::ServerError::UnsupportedCommand(
                 request.command,

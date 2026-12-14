@@ -10,13 +10,23 @@ use std::sync::Arc;
 
 use anyhow::Result as AnyhowResult;
 use async_trait::async_trait;
-use meow_common::{ConnType, Metadata, Network};
+use meow_common::{ConnType, InboundRouteOverride, Metadata, Network};
 use meow_config::VlessWsListenerConfig;
 use meow_server::listener::{serve_vless_ws, SessionHandler};
 use meow_server::stream::DynStream;
+use meow_server::transport::WsHints;
 use meow_server::vless::{Destination, VlessRequest};
 use meow_tunnel::Tunnel;
 use smol_str::SmolStr;
+
+/// Allowlisted `?out=` values on the VLESS/WS upgrade URL. Unknown values are
+/// ignored (the connection follows normal rules) rather than trusted: a
+/// client must never be able to name arbitrary inbounds or force REJECT.
+const OUT_ALIASES: [(&str, &str); 3] = [
+    ("direct", "DIRECT"),
+    ("pokemon", "宝可梦"),
+    ("ikuuu", "ikuuu自动选择"),
+];
 
 /// Session handler that feeds an authenticated VLESS stream into the shared
 /// client tunnel (rules, DNS, outbound adapters, and connection stats).
@@ -76,11 +86,23 @@ fn build_metadata(
 
 #[async_trait]
 impl SessionHandler for RouteSink {
-    async fn handle(&self, request: VlessRequest, stream: DynStream) -> meow_server::Result<()> {
+    async fn handle(
+        &self,
+        request: VlessRequest,
+        stream: DynStream,
+        hints: &WsHints,
+    ) -> meow_server::Result<()> {
         let mut stream = stream;
         // Peer address is not retained through the handshake; source metadata
         // is best-effort (None / port 0), like other listeners before sniff.
-        let metadata = self.metadata(&request, None);
+        let mut metadata = self.metadata(&request, None);
+        if let Some(out) = hints.params.get("out") {
+            if let Some((_, target)) = OUT_ALIASES.iter().find(|(alias, _)| *alias == out) {
+                if let Some(route) = InboundRouteOverride::new(Some(target), None) {
+                    route.apply(&mut metadata);
+                }
+            }
+        }
         self.relay(metadata, &mut stream).await;
         Ok(())
     }

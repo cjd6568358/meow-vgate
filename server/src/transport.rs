@@ -5,6 +5,7 @@
 //! inbounds without touching `meow-transport`, whose crate invariants forbid
 //! server code in `src/` and forbid depending on other meow crates.
 
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -31,7 +32,30 @@ use crate::stream::DynStream;
 /// bytes. Layers compose the same way as their client-side counterparts.
 #[async_trait]
 pub trait ServerTransport: Send + Sync {
-    async fn accept(&self, inner: DynStream) -> Result<DynStream>;
+    async fn accept(&self, inner: DynStream) -> Result<(DynStream, WsHints)>;
+}
+
+/// Per-connection hints carried on the WebSocket upgrade URL query.
+///
+/// Values are used verbatim by the app crate as allowlisted outbound names;
+/// this transport layer only parses them and never interprets them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WsHints {
+    pub params: HashMap<String, String>,
+}
+
+fn parse_ws_hints(query: Option<&str>) -> WsHints {
+    let mut params = HashMap::new();
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                if !key.is_empty() {
+                    params.insert(key.to_string(), value.to_string());
+                }
+            }
+        }
+    }
+    WsHints { params }
 }
 
 /// WebSocket accept layer (VLESS `network: ws`, port 19001).
@@ -56,7 +80,7 @@ impl ServerTransport for WsAccept {
     // tungstenite's `Callback` trait fixes the error type to a by-value
     // `http::Response<Option<String>>`; boxing it is not an option here.
     #[allow(clippy::result_large_err)]
-    async fn accept(&self, inner: DynStream) -> Result<DynStream> {
+    async fn accept(&self, inner: DynStream) -> Result<(DynStream, WsHints)> {
         let path = self.path.clone();
         // Xray/v2ray/mihomo VLESS-WS clients may carry the first application
         // bytes (the VLESS request header + initial payload) base64url-encoded
@@ -65,6 +89,8 @@ impl ServerTransport for WsAccept {
         // the decoded bytes must be fed to the VLESS reader BEFORE WS frames.
         let early = Arc::new(std::sync::Mutex::new(Vec::new()));
         let early_cb = Arc::clone(&early);
+        let hints = Arc::new(std::sync::Mutex::new(WsHints::default()));
+        let hints_cb = Arc::clone(&hints);
         let websocket: WebSocketStream<DynStream> = accept_hdr_async(
             inner,
             move |request: &Request,
@@ -73,6 +99,8 @@ impl ServerTransport for WsAccept {
                 // tungstenite supplies the Sec-WebSocket-Accept header; keep
                 // its response and only add the path check.
                 let response = validate_response_path(request, response, &path)?;
+                *hints_cb.lock().expect("hints mutex poisoned") =
+                    parse_ws_hints(request.uri().query());
                 if let Some(value) = request.headers().get("sec-websocket-protocol") {
                     if let Ok(text) = value.to_str() {
                         if let Some(decoded) = decode_early_data(text) {
@@ -86,9 +114,11 @@ impl ServerTransport for WsAccept {
         .await?;
 
         let early = early.lock().expect("early-data mutex poisoned").clone();
-        Ok(Box::new(WsByteStream::new_with_early_data(
-            websocket, early,
-        )))
+        let hints = hints.lock().expect("hints mutex poisoned").clone();
+        Ok((
+            Box::new(WsByteStream::new_with_early_data(websocket, early)) as DynStream,
+            hints,
+        ))
     }
 }
 

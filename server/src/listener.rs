@@ -15,13 +15,14 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::config::InboundConfig;
 use crate::error::{Result, ServerError};
 use crate::stream::DynStream;
-use crate::transport::{ServerTransport, WsAccept};
+use crate::transport::{ServerTransport, WsAccept, WsHints};
 use crate::vless::{self, VlessRequest, COMMAND_TCP, RESPONSE_HEADER};
 
 /// Per-connection entry point after the VLESS handshake has been authenticated.
 #[async_trait]
 pub trait SessionHandler: Send + Sync {
-    async fn handle(&self, request: VlessRequest, stream: DynStream) -> Result<()>;
+    async fn handle(&self, request: VlessRequest, stream: DynStream, hints: &WsHints)
+        -> Result<()>;
 }
 
 /// Default handler used by the smoke binary: log the destination, drop the
@@ -30,7 +31,12 @@ pub struct DiscardHandler;
 
 #[async_trait]
 impl SessionHandler for DiscardHandler {
-    async fn handle(&self, request: VlessRequest, _stream: DynStream) -> Result<()> {
+    async fn handle(
+        &self,
+        request: VlessRequest,
+        _stream: DynStream,
+        _hints: &WsHints,
+    ) -> Result<()> {
         tracing::info!(
             port = request.port,
             destination = ?request.destination,
@@ -95,7 +101,7 @@ async fn handle_connection(
     users: Arc<Vec<[u8; 16]>>,
     handler: Arc<dyn SessionHandler>,
 ) -> Result<()> {
-    let mut stream = WsAccept::new(ws_path).accept(Box::new(tcp)).await?;
+    let (mut stream, hints) = WsAccept::new(ws_path).accept(Box::new(tcp)).await?;
     let request = vless::read_request(&mut stream).await?;
 
     if !request.authenticate(users.as_slice()) {
@@ -106,5 +112,5 @@ async fn handle_connection(
     }
 
     stream.write_all(&RESPONSE_HEADER).await?;
-    handler.handle(request, stream).await
+    handler.handle(request, stream, &hints).await
 }

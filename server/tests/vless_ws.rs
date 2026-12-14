@@ -13,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use meow_server::config::InboundConfig;
 use meow_server::listener::{serve_vless_ws, SessionHandler};
 use meow_server::stream::DynStream;
+use meow_server::transport::WsHints;
 use meow_server::vless::{self, VlessRequest, COMMAND_TCP, COMMAND_UDP};
 use meow_server::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,7 +31,12 @@ struct Echo;
 
 #[async_trait]
 impl SessionHandler for Echo {
-    async fn handle(&self, _request: VlessRequest, stream: DynStream) -> Result<()> {
+    async fn handle(
+        &self,
+        _request: VlessRequest,
+        stream: DynStream,
+        _hints: &WsHints,
+    ) -> Result<()> {
         let (mut reader, mut writer) = tokio::io::split(stream);
         tokio::io::copy(&mut reader, &mut writer).await?;
         Ok(())
