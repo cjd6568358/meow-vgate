@@ -375,6 +375,7 @@ async fn delete_during_in_flight_refresh_discards_payload() {
         .as_mut()
         .unwrap()
         .push(RawSubscription {
+            enabled: true,
             name: "marker".into(),
             url: format!("http://{marker_addr}/sub"),
             interval: Some(3600),
@@ -643,6 +644,7 @@ async fn refresh_fetches_through_subscription_proxy() {
         subs.insert(
             0,
             meow_config::raw::RawSubscription {
+                enabled: true,
                 name: "ghost-sub".to_string(),
                 url: ghost_url,
                 interval: Some(3600),

@@ -4133,6 +4133,7 @@ async fn get_subscriptions_empty() {
 async fn get_subscriptions_with_data() {
     let mut raw = test_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "sub1".into(),
         url: "https://example.com/sub".into(),
         interval: Some(3600),
@@ -4167,6 +4168,7 @@ async fn get_subscriptions_with_data() {
 async fn get_subscriptions_reports_counts() {
     let mut raw = test_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "mysub".into(),
         url: "https://example.com".into(),
         interval: None,
@@ -4239,6 +4241,7 @@ async fn delete_subscription_clears_data() {
     let _globals_lane = process_globals_lane().await;
     let mut raw = test_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "delsub".into(),
         url: "https://example.com".into(),
         interval: None,
@@ -4357,6 +4360,7 @@ async fn refresh_subscription_deleted_mid_fetch_returns_404() {
 
     let mut raw = test_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "s".into(),
         url: format!("http://{addr}/sub.yaml"),
         interval: None,
@@ -4883,6 +4887,7 @@ async fn delete_subscription_without_backing_file_skips_persist() {
     let _globals_lane = process_globals_lane().await;
     let mut raw = test_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "delsub".into(),
         url: "https://example.com".into(),
         interval: None,
@@ -4999,6 +5004,7 @@ async fn refresh_subscription_without_backing_file_reports_not_persisted() {
 
     let mut raw = test_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "s".into(),
         url: format!("http://{addr}/sub.yaml"),
         interval: Some(600),
@@ -8558,6 +8564,7 @@ async fn put_configs_carries_subscription_tracking_forward() {
     raw.proxies = Some(vec![node]);
     raw.subscriptions = Some(vec![
         RawSubscription {
+            enabled: true,
             name: "s".into(),
             url: "https://a.example.com/".into(),
             interval: None,
@@ -8569,6 +8576,7 @@ async fn put_configs_carries_subscription_tracking_forward() {
             extra: Default::default(),
         },
         RawSubscription {
+            enabled: true,
             name: "t".into(),
             url: "https://t.example.com/".into(),
             interval: None,

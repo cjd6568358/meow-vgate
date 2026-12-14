@@ -90,6 +90,7 @@ fn save_roundtrip_with_subscriptions() {
 
     let mut raw = minimal_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "provider1".into(),
         url: "https://example.com/sub.yaml".into(),
         interval: Some(3600),
@@ -636,6 +637,7 @@ fn raw_config_extra_nested_scalar_keys_roundtrip() {
 #[test]
 fn raw_subscription_serde() {
     let sub = RawSubscription {
+        enabled: true,
         name: "test".into(),
         url: "https://example.com".into(),
         interval: Some(7200),
@@ -670,6 +672,7 @@ fn raw_subscription_serde() {
 #[test]
 fn raw_subscription_serde_applied_fields() {
     let sub = RawSubscription {
+        enabled: true,
         name: "test".into(),
         url: "https://example.com".into(),
         interval: None,
@@ -700,6 +703,7 @@ fn raw_subscription_serde_applied_fields() {
 #[test]
 fn raw_subscription_serde_proxy() {
     let sub = RawSubscription {
+        enabled: true,
         name: "test".into(),
         url: "https://example.com".into(),
         interval: Some(7200),
@@ -720,6 +724,7 @@ fn raw_subscription_serde_proxy() {
 fn raw_config_clone() {
     let mut raw = minimal_raw_config();
     raw.subscriptions = Some(vec![RawSubscription {
+        enabled: true,
         name: "s".into(),
         url: "u".into(),
         interval: None,

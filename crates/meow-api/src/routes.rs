@@ -686,6 +686,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/subscriptions/{name}/refresh",
             post(refresh_subscription),
         )
+        .route(
+            "/api/subscriptions/{name}/activate",
+            post(activate_subscription),
+        )
+        .route(
+            "/api/subscriptions/{name}/enabled",
+            post(set_subscription_enabled),
+        )
         // Proxy groups
         .route(
             "/api/proxy-groups",

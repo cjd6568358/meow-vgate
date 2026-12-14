@@ -521,6 +521,7 @@ mod tests {
 
     fn sub(name: &str) -> RawSubscription {
         RawSubscription {
+            enabled: true,
             name: name.to_string(),
             url: "http://x/sub".to_string(),
             interval: None,
