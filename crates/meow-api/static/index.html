@@ -372,10 +372,10 @@ async function loadProxySelector() {
         });
       });
       card.querySelectorAll('[data-testproxy]').forEach(btn => {
-        btn.addEventListener('click', (e) => { e.stopPropagation(); testProxyDelay(btn.dataset.testproxy); });
+        btn.addEventListener('click', (e) => { e.stopPropagation(); testProxyDelay(btn.dataset.testproxy, card); });
       });
       const gbtn = card.querySelector('[data-testgroup]');
-      if (gbtn) gbtn.addEventListener('click', () => testGroupDelay(g.name, g.proxies));
+      if (gbtn) gbtn.addEventListener('click', () => testGroupDelay(g.name, g.proxies, card));
       container.appendChild(card);
     }
   } catch (e) { toast('Failed to load proxies: ' + e.message, 'error'); }
@@ -383,29 +383,33 @@ async function loadProxySelector() {
 
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 
-function showDelay(name, text, ok) {
-  const el = document.querySelector(`[data-delay-for="${CSS.escape(name)}"]`);
+function showDelay(name, text, ok, card) {
+  // Scope to the group card that owns the button: the same proxy appears in
+  // several groups, and a document-wide query would update the wrong badge.
+  const root = card || document;
+  const el = Array.from(root.querySelectorAll('[data-delay-for]'))
+    .find(node => node.dataset.delayFor === name);
   if (!el) return;
   el.textContent = text;
   el.style.display = '';
   el.classList.toggle('delay-fail', !ok);
 }
 
-async function testProxyDelay(name) {
-  showDelay(name, '…', true);
+async function testProxyDelay(name, card) {
+  showDelay(name, '…', true, card);
   try {
     const q = `url=${encodeURIComponent(TEST_URL)}&timeout=5000`;
     const r = await api(`/proxies/${encodeURIComponent(name)}/delay?${q}`);
-    showDelay(name, r.delay + 'ms', true);
+    showDelay(name, r.delay + 'ms', true, card);
   } catch (e) {
-    showDelay(name, 'fail', false);
+    showDelay(name, 'fail', false, card);
   }
 }
 
-async function testGroupDelay(groupName, proxies) {
+async function testGroupDelay(groupName, proxies, card) {
   const testable = proxies.filter(n => n !== 'DIRECT' && n !== 'REJECT' && n !== 'REJECT-DROP');
   if (!testable.length) return;
-  for (const n of testable) showDelay(n, '…', true);
+  for (const n of testable) showDelay(n, '…', true, card);
   const q = `url=${encodeURIComponent(TEST_URL)}&timeout=5000`;
   const results = await Promise.all(testable.map(async n => {
     try {
@@ -416,8 +420,8 @@ async function testGroupDelay(groupName, proxies) {
     }
   }));
   for (const [n, delay] of results) {
-    if (delay === null) showDelay(n, 'fail', false);
-    else showDelay(n, delay + 'ms', true);
+    if (delay === null) showDelay(n, 'fail', false, card);
+    else showDelay(n, delay + 'ms', true, card);
   }
   const ok = results.filter(r => r[1] !== null).length;
   toast(`测速完成: ${ok}/${results.length} 可用`, ok ? 'success' : 'error');
