@@ -213,19 +213,10 @@ pub fn apply_node_only_subscription(
                     proxies.push(node.clone());
                 }
             }
-        } else if *target == "选择节点" || *target == "🔰 选择节点" {
-            // The historical selector was removed with the old subscription
-            // contribution; recreate it as a plain selector so the nodes are
-            // still manually selectable from the dashboard.
-            let mut proxies = names.clone();
-            proxies.push("DIRECT".to_string());
-            groups.push(RawProxyGroup {
-                name: target.to_string(),
-                group_type: "select".to_string(),
-                proxies: Some(proxies),
-                ..Default::default()
-            });
         }
+        // Missing target groups are skipped: activation must not invent new
+        // proxy groups. Only groups already declared in the config receive
+        // the inactive subscription's nodes.
     }
     Some(counts)
 }
