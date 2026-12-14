@@ -385,7 +385,7 @@ pub(super) async fn activate_subscription(
 /// Enable or disable a subscription. Enabling routes through the full
 /// activate path (exclusive single-active subscription).
 #[derive(Deserialize)]
-struct SetSubscriptionEnabledRequest {
+pub(super) struct SetSubscriptionEnabledRequest {
     enabled: bool,
 }
 
