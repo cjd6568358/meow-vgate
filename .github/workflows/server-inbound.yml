@@ -181,21 +181,17 @@ jobs:
           cache-on-failure: true
           key: size-${{ env.TARGET }}-zigbuild-0.23.2
 
-      # Zig 0.17.x publishes a single `zig-<ver>.tar.xz` (no platform in the
-      # filename); mlugg/setup-zig@v1 still looks for the legacy
-      # `zig-linux-x86_64-<ver>.tar.xz` name and 404s, so install manually.
+      # Zig 0.17.1 prebuilt Linux tarball uses `zig-x86_64-linux-<ver>.tar.xz`
+      # (mlugg/setup-zig@v1 still expects the legacy `zig-linux-x86_64-<ver>`
+      # name and 404s), so install the official prebuilt archive manually.
       - name: Setup Zig 0.17.1
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
           mkdir -p "$RUNNER_TEMP/zig"
-          tar -tf "$RUNNER_TEMP/zig.tar.xz" | head -n 20
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          ZIG_BIN=$(find "$RUNNER_TEMP/zig" -name zig -type f | head -n1)
-          [ -n "$ZIG_BIN" ] || { echo "::error::zig binary not found in tarball"; exit 1; }
-          chmod +x "$ZIG_BIN"
-          "$ZIG_BIN" version
-          echo "$(dirname "$ZIG_BIN")" >> "$GITHUB_PATH"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          "$RUNNER_TEMP/zig/zig" version
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
 
