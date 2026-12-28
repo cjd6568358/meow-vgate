@@ -2393,6 +2393,7 @@ dependencies = [
  "meow-listener",
  "meow-proxy",
  "meow-rules",
+ "meow-server",
  "meow-transport",
  "meow-trie",
  "meow-tunnel",
@@ -2410,6 +2411,7 @@ dependencies = [
  "tracing-appender",
  "tracing-log",
  "tracing-subscriber",
+ "uuid",
  "windows-service",
  "windows-sys 0.60.2",
  "x25519-dalek",
@@ -2703,6 +2705,22 @@ dependencies = [
  "thiserror",
  "tracing",
  "zstd",
+]
+
+[[package]]
+name = "meow-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "futures-util",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

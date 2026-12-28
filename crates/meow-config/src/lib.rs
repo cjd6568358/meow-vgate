@@ -619,6 +619,27 @@ pub enum ListenerSpec {
     /// `listener-vless` build feature — the same pattern as
     /// `type: anytls` vs. `listener-anytls`.
     Vless(VlessListenerConfig),
+    /// FORK DELTA (meow-vgate): plaintext VLESS over WebSocket server
+    /// inbound for the F4610U drop-in (port 19001). Separate from upstream's
+    /// TLS/REALITY `Vless` variant so the two can coexist.
+    #[cfg(feature = "server-inbound")]
+    VlessWs(VlessWsListenerConfig),
+}
+
+/// FORK DELTA (meow-vgate): one authenticated user of a VLESS/WS listener.
+#[cfg(feature = "server-inbound")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundUserConfig {
+    pub uuid: String,
+}
+
+/// FORK DELTA (meow-vgate): parsed `type: vless` listener with `ws-path`,
+/// served by `meow-server` and routed through the shared tunnel.
+#[cfg(feature = "server-inbound")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlessWsListenerConfig {
+    pub users: Vec<InboundUserConfig>,
+    pub ws_path: Option<String>,
 }
 
 /// Per-listener config for the `anytls` inbound (`ListenerSpec::Anytls`).
@@ -1180,6 +1201,8 @@ impl ListenerSpec {
             Self::Tun(_) => "tun",
             Self::Anytls(_) => "anytls",
             Self::Vless(_) => "vless",
+            #[cfg(feature = "server-inbound")]
+            Self::VlessWs(_) => "vless",
         }
     }
 }
@@ -6924,6 +6947,9 @@ fn parse_listener_spec(
             raw_l,
             default_bind,
         )?)),
+        #[cfg(feature = "server-inbound")]
+        "vless" => Ok(ListenerSpec::VlessWs(build_vless_ws_listener_spec(raw_l)?)),
+        #[cfg(not(feature = "server-inbound"))]
         "vless" => Ok(ListenerSpec::Vless(build_vless_listener_spec(
             raw_l,
             default_bind,
@@ -6932,6 +6958,56 @@ fn parse_listener_spec(
             "unknown listener type '{other}'; expected mixed, http, socks, socks5, tproxy, redir, shadowsocks, wireguard, anytls, vless, or tun"
         ),
     }
+}
+
+/// FORK DELTA: build the plaintext VLESS/WS listener spec. Users are the
+/// `users:` list shared with upstream's native VLESS listener; `ws_path`
+/// selects the WebSocket upgrade path (default `/ws` applied by the server).
+#[cfg(feature = "server-inbound")]
+fn build_vless_ws_listener_spec(
+    raw_l: &raw::RawListener,
+) -> Result<VlessWsListenerConfig, anyhow::Error> {
+    use raw::RawListenerUsers;
+    let entries = match raw_l.users.as_ref() {
+        Some(RawListenerUsers::List(entries)) if !entries.is_empty() => entries,
+        Some(RawListenerUsers::List(_)) => anyhow::bail!(
+            "listeners[{}].users: must not be empty for VLESS/WS",
+            raw_l.name
+        ),
+        Some(RawListenerUsers::Mapping(_)) => anyhow::bail!(
+            "listeners[{}].users: VLESS/WS expects a list of user entries, not a mapping",
+            raw_l.name
+        ),
+        None => anyhow::bail!("listeners[{}].users: required for VLESS/WS", raw_l.name),
+    };
+    let users = entries
+        .iter()
+        .map(|entry| {
+            let object = entry.as_object().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "listeners[{}].users[]: each user must be a mapping",
+                    raw_l.name
+                )
+            })?;
+            let uuid = object
+                .get("uuid")
+                .and_then(|value| value.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "listeners[{}].users[].uuid: required non-empty string",
+                        raw_l.name
+                    )
+                })?;
+            Ok(InboundUserConfig {
+                uuid: uuid.to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>, anyhow::Error>>()?;
+    Ok(VlessWsListenerConfig {
+        users,
+        ws_path: raw_l.ws_path.clone(),
+    })
 }
 
 /// Build a validated `SsListenerConfig` from a raw `listeners:` entry.
@@ -7759,6 +7835,7 @@ pub fn load_tls_identity_pair(
 /// Read a required string out of a `reality-config`-style captured map.
 /// `null` counts as missing — YAML writes it for a keyless `dest:` line,
 /// and a null is never the string the operator means.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn reality_required_string<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -7775,6 +7852,7 @@ fn reality_required_string<'a>(
 }
 
 /// Read a required non-empty list of strings out of a captured map.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn reality_required_string_list<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -7893,6 +7971,7 @@ pub fn validate_vless_security_identity(security: &VlessSecurity) -> Result<(), 
 /// Validate one `limit-fallback-{upload,download}` sub-map: optional
 /// keys `after-bytes`/`bytes-per-sec`/`burst-bytes-per-sec`, non-negative
 /// integers; unknown keys hard-error.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn parse_limit_fallback(
     value: Option<&serde_json::Value>,
     ctx: &str,
@@ -7936,6 +8015,7 @@ fn parse_limit_fallback(
 /// Absent and `{}` both mean the complete default; every explicit key is
 /// validated via [`meow_common::VlessRealityMimicSpec`]'s serde/range contract
 /// even when `mode: off` selects the v1 path.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn parse_vless_reality_mimic(
     obj: &serde_json::Map<String, serde_json::Value>,
     ctx: &str,
@@ -7980,6 +8060,7 @@ fn parse_vless_reality_mimic(
 /// false), everything else a hard error — unknown,
 /// Xray-only (`xver`, client-version pins, `show`, `masterKeyLog`), the
 /// outbound spelling, or the unsupported nested `proxy`.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn build_vless_reality_config(
     raw_l: &raw::RawListener,
     value: &serde_json::Value,
@@ -8221,6 +8302,7 @@ fn build_vless_reality_config(
 /// - `udp` defaults `true`; `false` rejects Mux/XUDP at the VLESS header.
 /// - `alpn` is a standard-TLS-only list of printable-ASCII strings
 ///   (1–255 B each, unique, at most 16); non-empty under REALITY errors.
+#[cfg_attr(feature = "server-inbound", allow(dead_code))]
 fn build_vless_listener_spec(
     raw_l: &raw::RawListener,
     default_bind: &str,
@@ -9904,6 +9986,18 @@ fn build_named_listeners(
         // `type: redir` lowers to a `TProxy` spec, which erases its origin —
         // the listen-default and warn-dedupe branches below still need it.
         let is_redir = raw_l.listener_type.eq_ignore_ascii_case("redir");
+        // FORK DELTA: this build deliberately ships only VLESS/WS. The
+        // deployment config still carries the unused VMess/mKCP entry;
+        // warn and skip it instead of failing the whole config, so the
+        // device can keep the exact same config.yaml.
+        #[cfg(feature = "server-inbound")]
+        if raw_l.listener_type.eq_ignore_ascii_case("vmess") {
+            warn!(
+                "listeners[{}]: type: vmess is not implemented in this build; ignored (19002 is unused)",
+                raw_l.name
+            );
+            continue;
+        }
         // `lan-*-ips` nested under a listener would land in `extra` as a
         // silently-dead access guard — hard error before `warn_extra`
         // can mislabel them unrecognized.

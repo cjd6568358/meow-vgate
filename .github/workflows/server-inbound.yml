@@ -1,0 +1,219 @@
+# meow-vgate fork-only workflow.
+#
+# Upstream test.yml only triggers on pushes to `main`, so a job added there
+# never runs on the `server-inbound` branch. This dedicated workflow keeps the
+# fork's server-inbound delta on its own trigger and out of upstream files.
+name: Server inbound
+
+on:
+  push:
+    branches: [server-inbound, server-vless-ws-v031, server-vless-ws-v033]
+    paths: ["crates/**", "server/**", "tests/**", "scripts/**", "Cargo.toml", "Cargo.lock", ".github/workflows/server-inbound.yml"]
+  pull_request:
+    branches: [server-inbound]
+    paths: ["crates/**", "server/**", "tests/**", "scripts/**", "Cargo.toml", "Cargo.lock", ".github/workflows/server-inbound.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  config-hooks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: C-01/C-02 config listener tests
+        run: cargo test -p meow-config --features server-inbound --test server_inbound_listener_test
+
+      - name: Clippy (server-inbound)
+        run: cargo clippy -p meow-config --features server-inbound --all-targets -- -D warnings
+
+  app-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install ARM target
+        run: rustup target add armv7-unknown-linux-gnueabihf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Server crate checks
+        working-directory: server
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
+      - name: Server ARM target type-check
+        working-directory: server
+        run: cargo check --target armv7-unknown-linux-gnueabihf
+
+      - name: C-03 single-process build
+        run: cargo clippy -p meow-app --features server-inbound --all-targets -- -D warnings
+
+      - name: Compile test (never run cross binaries)
+        run: cargo check -p meow-app --features server-inbound --tests
+
+  e2e-vless-ws:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build meow with server-inbound
+        run: cargo build -p meow-app --features server-inbound
+
+      - name: Download mihomo v1.19.34 (client side)
+        run: |
+          curl -fsSL -o /tmp/mihomo.gz \
+            https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-v1.19.34.gz
+          gunzip -f /tmp/mihomo.gz
+          chmod +x /tmp/mihomo
+          /tmp/mihomo -v
+
+      - name: Build VLESS/WS server bin
+        working-directory: server
+        run: cargo build --bin meow-server
+
+      - name: Run VLESS/WS end-to-end (19001)
+        env:
+          MEOW_SERVER_BIN: ${{ github.workspace }}/server/target/debug/meow-server
+        run: bash tests/e2e/vless_ws_e2e.sh
+
+  # armv7hf STATIC artifact (32-bit ARM hard-float, musl). Not the glibc
+  # gnueabihf target (dynamically linked, needs GLIBC_2.28). Uses upstream's
+  # container toolchain because boring-sys hits a time64-vs-libc clash on
+  # 32-bit musl that the script bridges. The script ends with a hard
+  # `file | grep statically linked` guard — a dynamic binary fails the job.
+  armv7-static:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: armv7-unknown-linux-musleabihf
+      TOOLCHAIN_IMAGE: ghcr.io/rust-cross/rust-musl-cross:armv7-musleabihf-amd64@sha256:c2603200841eac1a6681d7beef44816c9954b0f59952ae7ae96652788287e16f
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build armv7hf static single-process binary in toolchain container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e MEOW_EXTRA_CARGO_ARGS="--features server-inbound" \
+            -v "$PWD:/src" -w /src \
+            "$TOOLCHAIN_IMAGE" bash scripts/build-armv7-musl.sh
+
+      - name: Verify static linkage and report size
+        run: |
+          BIN="target/$TARGET/release/meow"
+          file "$BIN" | tee -a "$GITHUB_STEP_SUMMARY"
+          file "$BIN" | grep -q 'statically linked' || {
+            echo "::error::armv7hf binary is not statically linked"; exit 1;
+          }
+          size=$(stat -c%s "$BIN")
+          echo "armv7hf static single-process: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice::armv7hf static binary $size bytes (server-inbound, statically linked verified)"
+          # Same provisional 18 MiB cap as aarch64 (0.31 baseline is >14 MiB).
+          CAP=18874368
+          if [ "$size" -gt "$CAP" ]; then
+            echo "::error::armv7hf binary $size bytes exceeds hard cap $CAP bytes by $((size - CAP)) bytes (ADR 0001)"
+            exit 1
+          fi
+          echo "armv7hf cap: $CAP bytes, headroom $((CAP - size)) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meow-vgate-v0.31.0-armv7hf-linux-musl
+          path: target/armv7-unknown-linux-musleabihf/release/meow
+          if-no-files-found: error
+          retention-days: 7
+
+  # Manual-only aarch64 artifact (PonWrt 2.1 validation). Normal pushes stay
+  # armv7-only; trigger via workflow_dispatch when aarch64 is needed.
+  aarch64-static:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      TARGET: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read pinned toolchain channel
+        id: tc
+        run: |
+          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$tc" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tc.outputs.channel }}
+          targets: ${{ env.TARGET }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: size-${{ env.TARGET }}-zigbuild-0.23.2
+
+      # Zig 0.17.1 prebuilt Linux tarball uses `zig-x86_64-linux-<ver>.tar.xz`
+      # (mlugg/setup-zig@v1 still expects the legacy `zig-linux-x86_64-<ver>`
+      # name and 404s), so install the official prebuilt archive manually.
+      - name: Setup Zig 0.17.1
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          "$RUNNER_TEMP/zig/zig" version
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - run: cargo install --locked cargo-zigbuild --version 0.23.2
+
+      - name: Build aarch64 static single-process binary
+        env:
+          CARGO_TARGET_DIR: target/device
+        run: |
+          cargo zigbuild --release --locked \
+            --features server-inbound \
+            --target "$TARGET" --bin meow
+          BIN="target/device/$TARGET/release/meow"
+          file "$BIN" | tee -a "$GITHUB_STEP_SUMMARY"
+          file "$BIN" | grep -q 'statically linked' || {
+            echo "::error::aarch64 binary is not statically linked"; exit 1;
+          }
+          size=$(stat -c%s "$BIN")
+          echo "aarch64 static single-process: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meow-vgate-v0.31.0-aarch64-linux-musl
+          path: target/device/aarch64-unknown-linux-musl/release/meow
+          if-no-files-found: error
+          retention-days: 7
+

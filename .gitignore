@@ -33,3 +33,8 @@ website/node_modules
 website/.vitepress/cache
 website/.vitepress/dist
 .spec-inputs/
+
+# Local-only temp and WorkBuddy session data
+.temp/
+.workbuddy-ai/
+.workbuddy/

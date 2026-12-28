@@ -9,6 +9,7 @@ use super::*;
 #[derive(Serialize)]
 pub(super) struct SubscriptionInfo {
     name: String,
+    enabled: bool,
     url: String,
     interval: Option<u64>,
     last_updated: Option<i64>,
@@ -29,6 +30,7 @@ pub(super) async fn get_subscriptions(
         .iter()
         .map(|s| SubscriptionInfo {
             name: s.name.clone(),
+            enabled: s.enabled,
             url: s.url.clone(),
             interval: s.interval,
             last_updated: s.last_updated,
@@ -107,6 +109,7 @@ pub(super) async fn add_subscription(
         }
 
         let sub = RawSubscription {
+            enabled: true,
             name: body.name.clone(),
             url: body.url.clone(),
             interval: body.interval,
@@ -231,11 +234,11 @@ pub(super) async fn refresh_subscription(
         // The subscription may have been deleted while the fetch ran —
         // re-verify inside the lane so a removed subscription's payload
         // cannot resurrect (issue #543).
-        let sub_url = raw
+        let (sub_url, enabled) = raw
             .subscriptions
             .as_ref()
             .and_then(|subs| subs.iter().find(|s| s.name == name))
-            .map(|s| s.url.clone())
+            .map(|s| (s.url.clone(), s.enabled))
             .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
         // A same-name re-add (or `PUT /configs` rewrite) with a different
         // URL must not inherit the payload fetched from the old one
@@ -246,6 +249,24 @@ pub(super) async fn refresh_subscription(
                 "subscription changed while refresh was in flight".into(),
             ));
         }
+        // Stamp only after the fetched payload has been applied below; a
+        // failed fetch/apply must leave the previous nodes and timestamp.
+
+        // Active subscriptions keep their full contribution; inactive ones
+        // refresh nodes only and re-merge into the shared auto-select groups.
+        // Local content and sibling contributions survive either path.
+        let counts = if enabled {
+            meow_config::subscription::apply_subscription(&mut raw, &name, fetched)
+        } else {
+            meow_config::subscription::refresh_node_only_subscription(
+                &mut raw,
+                &name,
+                fetched,
+                meow_config::subscription::NODE_ONLY_TARGET_GROUPS,
+            )
+        }
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
+
         if let Some(sub) = raw
             .subscriptions
             .as_mut()
@@ -253,13 +274,6 @@ pub(super) async fn refresh_subscription(
         {
             sub.last_updated = Some(now);
         }
-
-        // Contribution merge (issue #640): local content and sibling
-        // subscriptions' entries survive; only this subscription's tracked
-        // contribution is replaced.
-        let counts = meow_config::subscription::apply_subscription(&mut raw, &name, fetched)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
-
         (raw, counts)
     };
     let update = subscription_update(&state.raw_config.read(), &snapshot, &name);
@@ -277,6 +291,213 @@ pub(super) async fn refresh_subscription(
         "proxy_count": counts.proxies,
         "group_count": counts.proxy_groups,
         "rule_count": counts.rules,
+        "persisted": persisted,
+    })))
+}
+
+/// Activate exactly one subscription: drop every subscription's current
+/// contribution, then rebuild the proxies/groups/rules purely from `name`.
+/// All other subscriptions are marked disabled so they no longer auto-update.
+/// Local (non-subscription) entries survive.
+async fn do_activate_subscription(
+    state: &Arc<AppState>,
+    name: &str,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let (url, proxy_name, strict) = {
+        let raw = state.raw_config.read();
+        let (url, proxy_name) = raw
+            .subscriptions
+            .as_ref()
+            .and_then(|subs| subs.iter().find(|s| s.name == name))
+            .map(|s| (s.url.clone(), s.proxy.clone()))
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
+        (url, proxy_name, raw.strict.unwrap_or(false))
+    };
+
+    let failed = |message: String| {
+        subscription_failed(name, &message);
+        (StatusCode::BAD_REQUEST, message)
+    };
+    let download_proxy = meow_config::internal_http::resolve_download_proxy(
+        &state.provider_dialer_registry,
+        proxy_name.as_deref(),
+    )
+    .map_err(|e| failed(e.to_string()))?;
+    let mut fetched =
+        meow_config::subscription::fetch_subscription(&url, strict, download_proxy.as_ref())
+            .await
+            .map_err(|e| failed(format!("fetch failed: {e}")))?;
+    meow_config::ech_dns::preresolve_ech(&mut fetched.proxies, strict)
+        .await
+        .map_err(|e| failed(format!("{e} (strict mode)")))?;
+
+    // Non-active subscriptions keep only their nodes. Fetch them outside the
+    // mutation lane just like the active payload; rules/groups are dropped in
+    // `apply_node_only_subscription` so they cannot pollute the rule chain.
+    let passive_specs: Vec<(String, String, Option<String>)> = {
+        let raw = state.raw_config.read();
+        raw.subscriptions
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|s| s.name != name)
+            .map(|s| (s.name.clone(), s.url.clone(), s.proxy.clone()))
+            .collect()
+    };
+    let mut passive_payloads = Vec::new();
+    for (other_name, other_url, other_proxy) in passive_specs {
+        let other_proxy = match meow_config::internal_http::resolve_download_proxy(
+            &state.provider_dialer_registry,
+            other_proxy.as_deref(),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("skip node-only subscription '{other_name}': {error}");
+                continue;
+            }
+        };
+        match meow_config::subscription::fetch_subscription(
+            &other_url,
+            strict,
+            other_proxy.as_ref(),
+        )
+        .await
+        {
+            Ok(mut nodes) => {
+                if let Err(error) =
+                    meow_config::ech_dns::preresolve_ech(&mut nodes.proxies, strict).await
+                {
+                    warn!("skip node-only subscription '{other_name}': {error}");
+                    continue;
+                }
+                passive_payloads.push((other_name, nodes));
+            }
+            Err(error) => warn!("skip node-only subscription '{other_name}': {error}"),
+        }
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let mutation = CONFIG_MUTATION.lock().await;
+    let (snapshot, counts) = {
+        let mut raw = state.raw_config.read().clone();
+        let current_url = raw
+            .subscriptions
+            .as_ref()
+            .and_then(|subs| subs.iter().find(|s| s.name == name))
+            .map(|s| s.url.clone())
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
+        if current_url != url {
+            return Err((
+                StatusCode::CONFLICT,
+                "subscription changed while activation was in flight".into(),
+            ));
+        }
+
+        // Clear EVERY tracked contribution; `apply_subscription` then adds
+        // the activated payload once, leaving local entries intact.
+        let all_names: Vec<String> = raw
+            .subscriptions
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        for other in &all_names {
+            meow_config::subscription::remove_subscription_contribution(&mut raw, other);
+        }
+        if let Some(ref mut subs) = raw.subscriptions {
+            for s in subs.iter_mut() {
+                s.enabled = s.name == name;
+                if s.enabled {
+                    s.last_updated = Some(now);
+                }
+            }
+        }
+        let counts = meow_config::subscription::apply_subscription(&mut raw, name, fetched)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
+        for (other_name, nodes) in passive_payloads {
+            if let Some(node_counts) = meow_config::subscription::apply_node_only_subscription(
+                &mut raw,
+                &other_name,
+                nodes,
+                meow_config::subscription::NODE_ONLY_TARGET_GROUPS,
+            ) {
+                info!(
+                    "node-only subscription '{other_name}': {} proxies added to auto-select groups",
+                    node_counts.proxies
+                );
+            }
+        }
+        (raw, counts)
+    };
+    let change = subscription_event(logbook::kind::CONFIG_CHANGE, "Activated", &snapshot, name);
+    let _mutation = commit_raw_candidate(state, snapshot.clone(), change, mutation)
+        .await
+        .inspect_err(|(_, message)| subscription_failed(name, message))?;
+    let persisted = persist_candidate(state, &snapshot, name).await?;
+
+    Ok(serde_json::json!({
+        "message": "subscription activated",
+        "active": name,
+        "proxy_count": counts.proxies,
+        "group_count": counts.proxy_groups,
+        "rule_count": counts.rules,
+        "persisted": persisted,
+    }))
+}
+
+pub(super) async fn activate_subscription(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    Ok(Json(do_activate_subscription(&state, &name).await?))
+}
+
+/// Enable or disable a subscription. Enabling routes through the full
+/// activate path (exclusive single-active subscription).
+#[derive(Deserialize)]
+pub(super) struct SetSubscriptionEnabledRequest {
+    enabled: bool,
+}
+
+pub(super) async fn set_subscription_enabled(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<SetSubscriptionEnabledRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if body.enabled {
+        return Ok(Json(do_activate_subscription(&state, &name).await?));
+    }
+
+    let mutation = CONFIG_MUTATION.lock().await;
+    let snapshot = {
+        let mut raw = state.raw_config.read().clone();
+        if raw
+            .subscriptions
+            .as_ref()
+            .is_none_or(|subs| !subs.iter().any(|s| s.name == name))
+        {
+            return Err((StatusCode::NOT_FOUND, "subscription not found".into()));
+        }
+        meow_config::subscription::remove_subscription_contribution(&mut raw, &name);
+        if let Some(s) = raw
+            .subscriptions
+            .as_mut()
+            .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+        {
+            s.enabled = false;
+        }
+        raw
+    };
+    let change = subscription_event(logbook::kind::CONFIG_CHANGE, "Disabled", &snapshot, &name);
+    let _mutation = commit_raw_candidate(&state, snapshot.clone(), change, mutation).await?;
+    let persisted = persist_candidate(&state, &snapshot, &name).await?;
+    Ok(Json(serde_json::json!({
+        "message": "subscription disabled",
         "persisted": persisted,
     })))
 }

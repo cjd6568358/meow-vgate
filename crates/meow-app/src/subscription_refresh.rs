@@ -91,16 +91,21 @@ pub async fn run_loop(
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
-                .filter(|s| match (s.interval, s.last_updated) {
-                    (_, None) => true,
-                    // Clamp before the i64 cast: `u64::MAX as i64` wraps
-                    // negative, which would retrigger a refresh every poll
-                    // (issue #648 review).
-                    (Some(interval), Some(last)) => {
-                        now.saturating_sub(last)
-                            >= interval.min(meow_common::MAX_DURATION_SECS) as i64
+                .filter(|s| {
+                    // Every subscription participates in timed refresh,
+                    // active or not. Disabled ones take the node-only merge
+                    // path below instead of being skipped.
+                    match (s.interval, s.last_updated) {
+                        (_, None) => true,
+                        // Clamp before the i64 cast: `u64::MAX as i64` wraps
+                        // negative, which would retrigger a refresh every poll
+                        // (issue #648 review).
+                        (Some(interval), Some(last)) => {
+                            now.saturating_sub(last)
+                                >= interval.min(meow_common::MAX_DURATION_SECS) as i64
+                        }
+                        (None, Some(_)) => false,
                     }
-                    (None, Some(_)) => false,
                 })
                 .map(|s| (s.name.clone(), s.url.clone(), s.proxy.clone()))
                 .collect()
@@ -200,15 +205,28 @@ pub async fn run_loop(
                             );
                             continue;
                         };
-                        sub.last_updated = Some(now);
+                        let enabled = sub.enabled;
 
-                        // Contribution merge (issue #640): the payload
-                        // replaces only this subscription's tracked entries
-                        // — local proxies/groups/rules and sibling
-                        // subscriptions' content survive the refresh.
-                        let counts =
+                        // Active: full payload. Inactive: nodes-only re-merge.
+                        // Both paths are applied to the candidate; a failure
+                        // above means this block is never reached, so the
+                        // previous contribution stays intact.
+                        let counts = if enabled {
                             meow_config::subscription::apply_subscription(&mut c, &name, fetched)
-                                .expect("the subscription entry was just re-verified");
+                        } else {
+                            meow_config::subscription::refresh_node_only_subscription(
+                                &mut c,
+                                &name,
+                                fetched,
+                                meow_config::subscription::NODE_ONLY_TARGET_GROUPS,
+                            )
+                        }
+                        .expect("the subscription entry was just re-verified");
+                        if let Some(sub) = c.subscriptions.as_mut().and_then(|subs| {
+                            subs.iter_mut().find(|s| s.name == name && s.url == url)
+                        }) {
+                            sub.last_updated = Some(now);
+                        }
                         debug!(
                             "subscription '{name}': committed \
                              {} proxies / {} groups / {} rules (merged totals)",
@@ -556,6 +574,7 @@ mod tests {
 
     fn sub(name: &str, url: &str) -> RawSubscription {
         RawSubscription {
+            enabled: true,
             name: name.to_string(),
             url: url.to_string(),
             interval: Some(3600),

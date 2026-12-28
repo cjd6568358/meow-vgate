@@ -298,6 +298,68 @@ pub fn apply_subscription(
 /// Only entries the subscription actually applied are dropped; local
 /// proxies, groups, and rules it never declared stay (issue #640). The
 /// `subscriptions` entry itself is retained for the caller to remove.
+/// Shared groups that receive proxies from a node-only (inactive)
+/// subscription. A missing group is skipped, never created.
+pub const NODE_ONLY_TARGET_GROUPS: &[&str] = &["自动选择", "🔰 选择节点"];
+
+/// Apply a non-active subscription as nodes only: its proxies become regular
+/// tracked contributions, its rules/groups are discarded, and the proxies are
+/// appended only to the shared groups named in `target_groups`.
+///
+/// No per-subscription group is created: the inactive subscription must not
+/// pollute the merged rule chain (the v2ex/DIRECT incident), and the user
+/// wants its nodes selectable only through `自动选择` / `选择节点`.
+pub fn apply_node_only_subscription(
+    raw: &mut RawConfig,
+    name: &str,
+    fetched: SubscriptionData,
+    target_groups: &[&str],
+) -> Option<SubscriptionCounts> {
+    let names: Vec<String> = fetched
+        .proxies
+        .iter()
+        .filter_map(|p| proxy_entry_name(p).map(str::to_string))
+        .collect();
+    let mut nodes_only = fetched;
+    nodes_only.proxy_groups.clear();
+    nodes_only.rules.clear();
+
+    let counts = apply_subscription(raw, name, nodes_only)?;
+    let groups = raw.proxy_groups.get_or_insert_with(Vec::new);
+    for target in target_groups {
+        if let Some(group) = groups.iter_mut().find(|g| &g.name == target) {
+            let proxies = group.proxies.get_or_insert_with(Vec::new);
+            for node in &names {
+                if !proxies.contains(node) {
+                    proxies.push(node.clone());
+                }
+            }
+        }
+        // Missing target groups are skipped: activation must not invent new
+        // proxy groups. Only groups already declared in the config receive
+        // the inactive subscription's nodes.
+    }
+    Some(counts)
+}
+
+/// Refresh a node-only subscription: drop its previous contribution first so
+/// stale proxies are also removed from the shared auto-select groups, then
+/// apply the freshly fetched nodes only.
+pub fn refresh_node_only_subscription(
+    raw: &mut RawConfig,
+    name: &str,
+    fetched: SubscriptionData,
+    target_groups: &[&str],
+) -> Option<SubscriptionCounts> {
+    // Build the replacement on a clone: a failed parse/apply must never
+    // remove the previously applied nodes from the live config.
+    let mut candidate = raw.clone();
+    remove_subscription_contribution(&mut candidate, name);
+    let counts = apply_node_only_subscription(&mut candidate, name, fetched, target_groups)?;
+    *raw = candidate;
+    Some(counts)
+}
+
 pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
     let Some(subs) = raw.subscriptions.as_ref() else {
         return;
@@ -330,6 +392,14 @@ pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
     }
     if let Some(groups) = raw.proxy_groups.as_mut() {
         groups.retain(|g| !prev_groups.contains(&g.name));
+        // A node-only (inactive) subscription also injects its proxies into
+        // shared auto-select groups. Drop those members too, otherwise a
+        // later disable/delete leaves dead names inside live groups.
+        for group in groups.iter_mut() {
+            if let Some(proxies) = group.proxies.as_mut() {
+                proxies.retain(|name| !prev_proxies.contains(name));
+            }
+        }
     }
     if let Some(rules) = raw.rules.as_mut() {
         subtract_rules_ordered(rules, &prev_rules, prepend_rules, prior_zone4);
@@ -653,6 +723,7 @@ mod tests {
 
     fn sub(name: &str) -> RawSubscription {
         RawSubscription {
+            enabled: true,
             name: name.to_string(),
             url: "http://x/sub".to_string(),
             interval: None,

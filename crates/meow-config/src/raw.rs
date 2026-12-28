@@ -1706,6 +1706,11 @@ pub struct RawListener {
     /// exclusive with the flat certificate pair in the typed builder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reality_config: Option<FiniteYamlValue>,
+    /// FORK DELTA (meow-vgate): WebSocket upgrade path for the plaintext
+    /// VLESS/WS server inbound on 19001. Ignored by upstream's TLS/REALITY
+    /// VLESS listener; only read when `server-inbound` is enabled.
+    #[cfg(feature = "server-inbound")]
+    pub ws_path: Option<String>,
 
     // ── upstream sub-options not yet supported by meow-rs ──
     // Captured as opaque `Value`s so their mere presence can be warned about
@@ -2454,12 +2459,19 @@ where
     deserializer.deserialize_any(PortListVisitor)
 }
 
+/// Existing subscription configs predate the enable switch; absence means
+/// enabled so upgrading never silently disables a working subscription.
+fn default_subscription_enabled() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawSubscription {
     pub name: String,
     pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_subscription_enabled")]
+    pub enabled: bool,
     pub interval: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_updated: Option<i64>,
