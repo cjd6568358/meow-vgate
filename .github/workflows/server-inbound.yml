@@ -183,7 +183,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v1
         with:
-          version: 0.13.0
+          version: 0.17.1
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
 
       - name: Build aarch64 static single-process binary
