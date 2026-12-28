@@ -189,9 +189,11 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
           mkdir -p "$RUNNER_TEMP/zig"
+          tar -tf "$RUNNER_TEMP/zig.tar.xz" | head -n 20
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          ZIG_BIN=$(find "$RUNNER_TEMP/zig" -type f -name zig -perm -111 | head -n1)
+          ZIG_BIN=$(find "$RUNNER_TEMP/zig" -name zig -type f | head -n1)
           [ -n "$ZIG_BIN" ] || { echo "::error::zig binary not found in tarball"; exit 1; }
+          chmod +x "$ZIG_BIN"
           "$ZIG_BIN" version
           echo "$(dirname "$ZIG_BIN")" >> "$GITHUB_PATH"
 
